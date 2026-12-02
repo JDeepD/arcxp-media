@@ -15,7 +15,54 @@ Single static Go binary for migrating media from **Arc XP** to **WordPress VIP**
 - **Strict VIP compliance without filename normalization:** `pack` streams directly from `pool/` into store-only (`zip.Store`) zips with zero staging copies, validates VIP path/size/extension rules (`<= 255` chars, `<= max-file-mb`, no hidden segments, configurable allowlist), and exports rejected items via `--report-skipped <file.csv>`.
 - **Safe sequential VIP importing & stub backfill:** runs `vip @<app> import media` under an exclusive `flock`, logs every attempt, supports `--delete-after-import`, and exports `export-backfill` NDJSON[.gz] for WordPress stub cleanup.
 
-## Build
+## Install
+
+Prebuilt static binaries (`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`) with SHA-256 verification are published automatically to GitHub Releases on every `v*` tag.
+
+### From Private Repo (with GitHub PAT)
+
+```bash
+export GITHUB_TOKEN="ghp_your_token_with_repo_read"
+curl -fsSL \
+  -H "Authorization: Bearer $GITHUB_TOKEN" \
+  -H "Accept: application/vnd.github.raw" \
+  https://api.github.com/repos/JDeepD/arcxp-media/contents/install.sh | sh
+```
+
+If `gh` CLI is already authenticated on the machine:
+
+```bash
+export GITHUB_TOKEN="$(gh auth token)"
+curl -fsSL \
+  -H "Authorization: Bearer $GITHUB_TOKEN" \
+  -H "Accept: application/vnd.github.raw" \
+  https://api.github.com/repos/JDeepD/arcxp-media/contents/install.sh | sh
+```
+
+### Pin a Version or Custom Directory
+
+```bash
+curl -fsSL \
+  -H "Authorization: Bearer $GITHUB_TOKEN" \
+  -H "Accept: application/vnd.github.raw" \
+  https://api.github.com/repos/JDeepD/arcxp-media/contents/install.sh | VERSION=v0.1.0 INSTALL_DIR="$HOME/.local/bin" sh
+```
+
+> If the repository is made public in the future, no token is needed:
+> ```bash
+> curl -fsSL https://raw.githubusercontent.com/JDeepD/arcxp-media/main/install.sh | sh
+> ```
+
+### Publishing a New Release
+
+Tagging and pushing a semver tag triggers [.github/workflows/release.yml](.github/workflows/release.yml), which runs `go vet` + `go test -race`, builds all 4 static archives + `checksums.txt`, and publishes a GitHub Release:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+## Build from Source
 
 ```bash
 # Local build
