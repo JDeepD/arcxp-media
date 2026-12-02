@@ -1,0 +1,27 @@
+# Built binaries
+/bin/
+/dist/
+arcxp-media
+arcxp-media-*
+
+# Local runtime state
+.env
+*.db
+*.db-wal
+*.db-shm
+backups/
+pool/
+output_zips/
+logs/
+*.lock
+*.zip
+*.zip.tmp
+*.part
+*.ndjson
+*.ndjson.gz
+*.csv
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

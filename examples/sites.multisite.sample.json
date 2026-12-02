@@ -1,0 +1,5 @@
+[
+  { "blog_id": 1, "slug": "root",   "name": "Flagship Site", "prod_domain": "www.example.com",    "batch": "batch1" },
+  { "blog_id": 2, "slug": "pilot",  "name": "Pilot Edition", "prod_domain": "pilot.example.com",  "batch": "pilot"  },
+  { "blog_id": 3, "slug": "sports", "name": "Sports Brand",  "prod_domain": "sports.example.com", "batch": "batch2" }
+]

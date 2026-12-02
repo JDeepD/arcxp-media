@@ -1,0 +1,15 @@
+[
+  { "blog_id": 1,  "slug": "mwn",           "name": "Metro World News",    "prod_domain": "www.metroworldnews.com",   "batch": "batch1" },
+  { "blog_id": 2,  "slug": "mwnmexico",     "name": "Publimetro México",   "prod_domain": "www.publimetro.com.mx",    "batch": "pilot"  },
+  { "blog_id": 3,  "slug": "mwnchile",      "name": "Publimetro Chile",    "prod_domain": "www.publimetro.cl",        "batch": "batch1" },
+  { "blog_id": 4,  "slug": "mwncolombia",   "name": "Publimetro Colombia", "prod_domain": "www.publimetro.co",        "batch": "batch1" },
+  { "blog_id": 5,  "slug": "mwnecuador",    "name": "Metro Ecuador",       "prod_domain": "www.metroecuador.com.ec",  "batch": "batch1" },
+  { "blog_id": 6,  "slug": "mwnguatemala",  "name": "Publinews Guatemala", "prod_domain": "www.publinews.gt",         "batch": "batch1" },
+  { "blog_id": 7,  "slug": "mwnbrasil",     "name": "Metro Jornal Brasil", "prod_domain": "www.mwnjornal.com.br",     "batch": "batch2" },
+  { "blog_id": 8,  "slug": "fayerwayer",    "name": "FayerWayer",          "prod_domain": "www.fayerwayer.com",       "batch": "batch2" },
+  { "blog_id": 9,  "slug": "nuevamujer",    "name": "Nueva Mujer",         "prod_domain": "www.nuevamujer.com",       "batch": "batch2" },
+  { "blog_id": 10, "slug": "sagrosso",      "name": "Sagrosso",            "prod_domain": "www.sagrosso.com",         "batch": "batch2" },
+  { "blog_id": 11, "slug": "elcalce",       "name": "El Calce",            "prod_domain": "www.elcalce.com",          "batch": "batch2" },
+  { "blog_id": 12, "slug": "ferplei",       "name": "Ferplei",             "prod_domain": "www.ferplei.com",          "batch": "batch2" },
+  { "blog_id": 13, "slug": "mwnpuertorico", "name": "Metro Puerto Rico",   "prod_domain": "www.metro.pr",             "batch": "batch2" }
+]

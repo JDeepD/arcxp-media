@@ -1,0 +1,172 @@
+package packer
+
+import (
+	"archive/zip"
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/jdeepd/arcxp-media/internal/config"
+	"github.com/jdeepd/arcxp-media/internal/store"
+)
+
+func TestPackSingleSiteChunkNaming(t *testing.T) {
+	dir := t.TempDir()
+	poolDir := filepath.Join(dir, "pool")
+	zipsDir := filepath.Join(dir, "output_zips")
+	st, err := store.Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	full := filepath.Join(poolDir, "myorg", "HERO.jpg")
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte("hero-image"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.UpsertSeedBatch([]store.SeedItem{{
+		RemoteID: "HERO", URL: "https://cdn/myorg/HERO.jpg", PoolRel: "myorg/HERO.jpg",
+		BlogID: 1, SiteSlug: "main", DestRel: "myorg/HERO.jpg",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`UPDATE assets SET status='completed', file_size=10`); err != nil {
+		t.Fatal(err)
+	}
+
+	reg, _ := config.LoadSiteRegistry("")
+	sum, err := Pack(context.Background(), st, Options{
+		PoolDir:     poolDir,
+		ZipsDir:     zipsDir,
+		Sites:       reg.All(),
+		ChunkSizeMB: 10,
+		Multisite:   reg.IsMultisite(),
+		Validator:   NewValidator(2048, DefaultAllowExt, "", false),
+	})
+	if err != nil || sum.ChunksPacked != 1 || sum.FilesPacked != 1 {
+		t.Fatalf("single-site Pack failed: %+v, err=%v", sum, err)
+	}
+	if _, err := os.Stat(filepath.Join(zipsDir, "chunk_0001.zip")); err != nil {
+		t.Fatalf("expected single-site chunk_0001.zip: %v", err)
+	}
+}
+
+func TestPackMultisiteVIPRulesAndZipStructure(t *testing.T) {
+	dir := t.TempDir()
+	poolDir := filepath.Join(dir, "pool")
+	zipsDir := filepath.Join(dir, "output_zips")
+	st, err := store.Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	writePool := func(rel string, body string) {
+		full := filepath.Join(poolDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writePool("myorg/SHARED.JPG", "shared-image-bytes")
+	writePool("myorg/BAD.jfif", "jfif-image-bytes")
+	writePool("myorg/BOGUS.000", "bogus-ext-bytes")
+	writePool("myorg/EMPTY.jpg", "")
+	writePool("myorg/.hidden.jpg", "hidden-bytes")
+	longName := "myorg/" + strings.Repeat("A", 245) + ".jpg"
+	writePool(longName, "too-long-path")
+
+	items := []store.SeedItem{
+		{RemoteID: "SHARED", URL: "https://cdn/myorg/SHARED.JPG", PoolRel: "myorg/SHARED.JPG", BlogID: 1, SiteSlug: "root", DestRel: "myorg/SHARED.JPG"},
+		{RemoteID: "SHARED", URL: "https://cdn/myorg/SHARED.JPG", PoolRel: "myorg/SHARED.JPG", BlogID: 2, SiteSlug: "pilot", DestRel: "sites/2/myorg/SHARED.JPG"},
+		{RemoteID: "JFIF", URL: "https://cdn/myorg/BAD.jfif", PoolRel: "myorg/BAD.jfif", BlogID: 2, SiteSlug: "pilot", DestRel: "sites/2/myorg/BAD.jfif"},
+		{RemoteID: "BOGUS", URL: "https://cdn/myorg/BOGUS.000", PoolRel: "myorg/BOGUS.000", BlogID: 2, SiteSlug: "pilot", DestRel: "sites/2/myorg/BOGUS.000"},
+		{RemoteID: "EMPTY", URL: "https://cdn/myorg/EMPTY.jpg", PoolRel: "myorg/EMPTY.jpg", BlogID: 2, SiteSlug: "pilot", DestRel: "sites/2/myorg/EMPTY.jpg"},
+		{RemoteID: "HIDDEN", URL: "https://cdn/myorg/.hidden.jpg", PoolRel: "myorg/.hidden.jpg", BlogID: 2, SiteSlug: "pilot", DestRel: "sites/2/myorg/.hidden.jpg"},
+		{RemoteID: "LONG", URL: "https://cdn/" + longName, PoolRel: longName, BlogID: 2, SiteSlug: "pilot", DestRel: "sites/2/" + longName},
+		{RemoteID: "MISSING", URL: "https://cdn/myorg/MISSING.jpg", PoolRel: "myorg/MISSING.jpg", BlogID: 2, SiteSlug: "pilot", DestRel: "sites/2/myorg/MISSING.jpg"},
+	}
+	if _, err := st.UpsertSeedBatch(items); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`UPDATE assets SET status='completed', file_size=20`); err != nil {
+		t.Fatal(err)
+	}
+
+	reg, err := config.NewSiteRegistry([]config.Site{
+		{BlogID: 1, Slug: "root", Name: "Root"},
+		{BlogID: 2, Slug: "pilot", Name: "Pilot"},
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sum, err := Pack(context.Background(), st, Options{
+		PoolDir:     poolDir,
+		ZipsDir:     zipsDir,
+		Sites:       reg.All(),
+		ChunkSizeMB: 10,
+		Jobs:        2,
+		Multisite:   true,
+		Validator:   NewValidator(2048, DefaultAllowExt, "", false),
+	})
+	if err != nil {
+		t.Fatalf("Pack: %v", err)
+	}
+	if sum.ChunksPacked != 2 || sum.FilesPacked != 2 || sum.FilesSkipped != 6 {
+		t.Fatalf("unexpected pack summary: %+v", sum)
+	}
+
+	zr1, err := zip.OpenReader(filepath.Join(zipsDir, "site01_root_chunk_0001.zip"))
+	if err != nil {
+		t.Fatalf("open blog 1 zip: %v", err)
+	}
+	defer zr1.Close()
+	if len(zr1.File) != 1 || zr1.File[0].Name != "uploads/myorg/SHARED.JPG" || zr1.File[0].Method != zip.Store {
+		t.Fatalf("unexpected blog 1 zip entry: %+v", zr1.File[0])
+	}
+
+	zr2, err := zip.OpenReader(filepath.Join(zipsDir, "site02_pilot_chunk_0001.zip"))
+	if err != nil {
+		t.Fatalf("open blog 2 zip: %v", err)
+	}
+	defer zr2.Close()
+	if len(zr2.File) != 1 || zr2.File[0].Name != "uploads/sites/2/myorg/SHARED.JPG" {
+		t.Fatalf("unexpected blog 2 zip entry: %+v", zr2.File[0])
+	}
+
+	csvPath := filepath.Join(dir, "skipped.csv")
+	n, err := WriteSkippedCSV(st, []int{2}, csvPath)
+	if err != nil || n != 6 {
+		t.Fatalf("WriteSkippedCSV: n=%d err=%v", n, err)
+	}
+
+	// Re-queue .jfif and pack with --extra-ext jfif -> monotonic chunk 0002.
+	if _, err := st.DB().Exec(`UPDATE placements SET zip_chunk=NULL WHERE zip_chunk='SKIPPED:disallowed-ext:.jfif'`); err != nil {
+		t.Fatal(err)
+	}
+	b2, _ := reg.ResolveTargets("pilot", "")
+	sum2, err := Pack(context.Background(), st, Options{
+		PoolDir:     poolDir,
+		ZipsDir:     zipsDir,
+		Sites:       b2,
+		ChunkSizeMB: 10,
+		Multisite:   true,
+		Validator:   NewValidator(2048, DefaultAllowExt, "jfif", false),
+	})
+	if err != nil || sum2.ChunksPacked != 1 || sum2.FilesPacked != 1 {
+		t.Fatalf("second pack with --extra-ext jfif: %+v, err=%v", sum2, err)
+	}
+	if _, err := os.Stat(filepath.Join(zipsDir, "site02_pilot_chunk_0002.zip")); err != nil {
+		t.Fatalf("expected monotonic chunk 0002: %v", err)
+	}
+}

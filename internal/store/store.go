@@ -1,0 +1,199 @@
+package store
+
+import (
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// Asset download lifecycle statuses.
+const (
+	AssetPending    = "pending"
+	AssetInProgress = "in_progress"
+	AssetCompleted  = "completed"
+	AssetFailed     = "failed"
+	AssetSkipped    = "skipped"
+)
+
+// Chunk lifecycle statuses.
+const (
+	ChunkPacked    = "packed"
+	ChunkImporting = "importing"
+	ChunkImported  = "imported"
+	ChunkFailed    = "failed"
+	ChunkDeleted   = "deleted"
+)
+
+// Store wraps the single-writer SQLite tracking database (`media.db`).
+// It holds canonical assets (downloaded once into pool/), per-site multisite
+// placements, packed zip chunks, and VIP import state.
+type Store struct {
+	db   *sql.DB
+	path string
+}
+
+// Open creates/opens the SQLite database at path with WAL mode and applies the schema.
+func Open(path string) (*Store, error) {
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, fmt.Errorf("create db dir %q: %w", dir, err)
+		}
+	}
+
+	dsn := fmt.Sprintf(
+		"file:%s?_pragma=busy_timeout(15000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)",
+		path,
+	)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite %q: %w", path, err)
+	}
+	// SQLite supports a single writer at a time; keep pool at 1 to avoid SQLITE_BUSY churn.
+	db.SetMaxOpenConns(1)
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping sqlite %q: %w", path, err)
+	}
+
+	s := &Store{db: db, path: path}
+	if err := s.migrate(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) DB() *sql.DB  { return s.db }
+func (s *Store) Path() string { return s.path }
+
+// Backup creates a consistent point-in-time SQLite snapshot using VACUUM INTO.
+// Returns the created backup path (or empty string if DB has no assets yet).
+func (s *Store) Backup(backupDir, label string) (string, error) {
+	var count int64
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM assets`).Scan(&count); err != nil {
+		return "", fmt.Errorf("count assets before backup: %w", err)
+	}
+	if count == 0 {
+		return "", nil
+	}
+
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		return "", fmt.Errorf("create backup dir %q: %w", backupDir, err)
+	}
+	if label == "" {
+		label = "snapshot"
+	}
+	ts := time.Now().UTC().Format("20060102-150405")
+	dest := filepath.Join(backupDir, fmt.Sprintf("media-%s-%s.db", label, ts))
+	// Ensure no stale target exists.
+	_ = os.Remove(dest)
+
+	if _, err := s.db.Exec(`VACUUM INTO ?`, dest); err != nil {
+		return "", fmt.Errorf("sqlite backup to %q: %w", dest, err)
+	}
+	return dest, nil
+}
+
+func (s *Store) migrate() error {
+	const schema = `
+CREATE TABLE IF NOT EXISTS assets (
+    remote_id     TEXT    PRIMARY KEY,
+    source_type   TEXT    NOT NULL DEFAULT 'photo',
+    url           TEXT    NOT NULL,
+    pool_rel      TEXT    NOT NULL,
+    status        TEXT    NOT NULL DEFAULT 'pending',
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    http_status   INTEGER,
+    error         TEXT,
+    mime_type     TEXT,
+    file_size     INTEGER,
+    etag          TEXT,
+    rmt_created   TEXT,
+    rmt_modified  TEXT,
+    downloaded_at TEXT,
+    created_at    TEXT    NOT NULL,
+    updated_at    TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_assets_status      ON assets(status);
+CREATE INDEX IF NOT EXISTS idx_assets_type_status ON assets(source_type, status);
+CREATE INDEX IF NOT EXISTS idx_assets_modified    ON assets(rmt_modified);
+CREATE INDEX IF NOT EXISTS idx_assets_pool_rel    ON assets(pool_rel);
+
+CREATE TABLE IF NOT EXISTS placements (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    remote_id     TEXT    NOT NULL REFERENCES assets(remote_id),
+    blog_id       INTEGER NOT NULL,
+    site_slug     TEXT    NOT NULL,
+    wp_post_id    INTEGER,
+    dest_rel      TEXT    NOT NULL,
+    zip_chunk     TEXT,
+    created_at    TEXT    NOT NULL,
+    updated_at    TEXT    NOT NULL,
+    UNIQUE(blog_id, remote_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_placements_blog_chunk ON placements(blog_id, zip_chunk);
+CREATE INDEX IF NOT EXISTS idx_placements_site_chunk ON placements(site_slug, zip_chunk);
+CREATE INDEX IF NOT EXISTS idx_placements_remote_id  ON placements(remote_id);
+CREATE INDEX IF NOT EXISTS idx_placements_dest_rel   ON placements(dest_rel);
+CREATE INDEX IF NOT EXISTS idx_placements_unpacked   ON placements(blog_id, id) WHERE zip_chunk IS NULL;
+CREATE INDEX IF NOT EXISTS idx_placements_skipped    ON placements(zip_chunk) WHERE zip_chunk LIKE 'SKIPPED:%';
+
+CREATE TABLE IF NOT EXISTS chunks (
+    chunk_name    TEXT    PRIMARY KEY,
+    blog_id       INTEGER NOT NULL,
+    site_slug     TEXT    NOT NULL,
+    chunk_seq     INTEGER NOT NULL,
+    file_path     TEXT    NOT NULL,
+    file_count    INTEGER NOT NULL,
+    total_bytes   INTEGER NOT NULL,
+    zip_bytes     INTEGER NOT NULL,
+    status        TEXT    NOT NULL DEFAULT 'packed',
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    error         TEXT,
+    vip_log_path  TEXT,
+    packed_at     TEXT    NOT NULL,
+    imported_at   TEXT,
+    updated_at    TEXT    NOT NULL,
+    UNIQUE(blog_id, chunk_seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_chunks_blog_status ON chunks(blog_id, status);
+CREATE INDEX IF NOT EXISTS idx_chunks_status      ON chunks(status);
+
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);`
+
+	if _, err := s.db.Exec(schema); err != nil {
+		return fmt.Errorf("apply sqlite schema: %w", err)
+	}
+	return nil
+}
+
+func nowUTC() string {
+	return time.Now().UTC().Format(time.RFC3339)
+}
+
+func placeholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.Repeat("?,", n-1) + "?"
+}
+
+func intArgs(ids []int) []any {
+	out := make([]any, len(ids))
+	for i, id := range ids {
+		out[i] = id
+	}
+	return out
+}

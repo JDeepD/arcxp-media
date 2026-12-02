@@ -1,0 +1,502 @@
+package source
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/go-sql-driver/mysql"
+	"golang.org/x/crypto/ssh"
+
+	"github.com/jdeepd/arcxp-media/internal/config"
+	"github.com/jdeepd/arcxp-media/internal/store"
+)
+
+// SSHConfig describes an optional SSH bastion through which MySQL is dialed.
+type SSHConfig struct {
+	Host          string
+	User          string
+	KeyPath       string
+	KeyPassphrase string
+	Password      string
+}
+
+// MySQLSource wraps a MySQL/MariaDB connection (optionally tunneled over SSH).
+type MySQLSource struct {
+	db        *sql.DB
+	sshClient *ssh.Client
+}
+
+var (
+	sshDialMu  sync.Mutex
+	sshClients = make(map[string]*ssh.Client)
+)
+
+// OpenMySQL connects to MySQL/MariaDB. When sshCfg has a non-empty Host, the
+// TCP connection is tunneled through SSH without requiring manual `ssh -L`.
+func OpenMySQL(dsn string, sshCfg *SSHConfig) (*MySQLSource, error) {
+	if strings.TrimSpace(dsn) == "" {
+		return nil, fmt.Errorf("MySQL DSN is required (set ARCXP_MEDIA_MYSQL_DSN or --dsn)")
+	}
+
+	var client *ssh.Client
+	if sshCfg != nil && strings.TrimSpace(sshCfg.Host) != "" {
+		c, err := dialSSH(sshCfg)
+		if err != nil {
+			return nil, fmt.Errorf("ssh dial %s: %w", sshCfg.Host, err)
+		}
+		client = c
+
+		netName := fmt.Sprintf("arcxpssh-%d", time.Now().UnixNano())
+		sshDialMu.Lock()
+		sshClients[netName] = c
+		sshDialMu.Unlock()
+
+		mysql.RegisterDialContext(netName, func(ctx context.Context, addr string) (net.Conn, error) {
+			return c.Dial("tcp", addr)
+		})
+		if strings.Contains(dsn, "@tcp(") {
+			dsn = strings.Replace(dsn, "@tcp(", "@"+netName+"(", 1)
+		}
+	}
+
+	// Send literal values so MySQL plans keyset pagination with actual ID bounds.
+	dsn = ensureDSNParam(dsn, "interpolateParams", "true")
+
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		if client != nil {
+			_ = client.Close()
+		}
+		return nil, fmt.Errorf("open mysql: %w", err)
+	}
+	db.SetMaxOpenConns(4)
+	db.SetConnMaxLifetime(5 * time.Minute)
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		if client != nil {
+			_ = client.Close()
+		}
+		return nil, fmt.Errorf("ping mysql: %w", err)
+	}
+	return &MySQLSource{db: db, sshClient: client}, nil
+}
+
+// DB exposes the underlying *sql.DB for ad-hoc query commands.
+func (s *MySQLSource) DB() *sql.DB { return s.db }
+
+// Close closes the DB pool and underlying SSH client (if any).
+func (s *MySQLSource) Close() error {
+	err := s.db.Close()
+	if s.sshClient != nil {
+		_ = s.sshClient.Close()
+	}
+	return err
+}
+
+func dialSSH(c *SSHConfig) (*ssh.Client, error) {
+	var auths []ssh.AuthMethod
+	if c.KeyPath != "" {
+		key, err := os.ReadFile(c.KeyPath)
+		if err != nil {
+			return nil, fmt.Errorf("read ssh key %q: %w", c.KeyPath, err)
+		}
+		var signer ssh.Signer
+		if c.KeyPassphrase != "" {
+			signer, err = ssh.ParsePrivateKeyWithPassphrase(key, []byte(c.KeyPassphrase))
+		} else {
+			signer, err = ssh.ParsePrivateKey(key)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("parse ssh key %q: %w", c.KeyPath, err)
+		}
+		auths = append(auths, ssh.PublicKeys(signer))
+	}
+	if c.Password != "" {
+		auths = append(auths, ssh.Password(c.Password))
+	}
+	if len(auths) == 0 {
+		return nil, fmt.Errorf("no SSH auth provided (set ARCXP_MEDIA_SSH_KEY or ARCXP_MEDIA_SSH_PASSWORD)")
+	}
+
+	host := strings.TrimSpace(c.Host)
+	if !strings.Contains(host, ":") {
+		host += ":22"
+	}
+	cfg := &ssh.ClientConfig{
+		User:            c.User,
+		Auth:            auths,
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         15 * time.Second,
+	}
+	return ssh.Dial("tcp", host, cfg)
+}
+
+func ensureDSNParam(dsn, key, value string) string {
+	if strings.Contains(dsn, key+"=") {
+		return dsn
+	}
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	return dsn + sep + key + "=" + value
+}
+
+// MySQLStubsOptions configures seeding directly from WordPress attachment tables
+// (`wp_<blog_id>_posts` + `wp_<blog_id>_postmeta`).
+type MySQLStubsOptions struct {
+	TablePrefix     string // default "wp_"
+	IDMetaKey       string // default "_arc_id"
+	StubMetaKey     string // default "_arc_media_stub"
+	IncludeNonStubs bool   // false = only rows carrying _arc_media_stub='1'
+	ImageCDNBase    string
+	Sites           []config.Site
+	ModFrom         string
+	ModTo           string
+	Limit           int
+	BatchSize       int
+}
+
+// MySQLSeedSummary reports seeding counts from MySQL.
+type MySQLSeedSummary struct {
+	RowsRead      int64
+	RowsSkipped   int64
+	AssetsNew     int64
+	PlacementsNew int64
+}
+
+// StreamWordPressStubs reads attachment stubs from each site's WordPress tables
+// using keyset pagination on `p.ID > ?` and calls emit per batch.
+func (s *MySQLSource) StreamWordPressStubs(
+	ctx context.Context,
+	opts MySQLStubsOptions,
+	emit func([]store.SeedItem) (store.SeedStats, error),
+) (MySQLSeedSummary, error) {
+	var sum MySQLSeedSummary
+	if opts.BatchSize <= 0 {
+		opts.BatchSize = 2000
+	}
+	prefix := opts.TablePrefix
+	if prefix == "" {
+		prefix = "wp_"
+	}
+	idMetaKey := opts.IDMetaKey
+	if idMetaKey == "" {
+		idMetaKey = "_arc_id"
+	}
+	stubMetaKey := opts.StubMetaKey
+	if stubMetaKey == "" {
+		stubMetaKey = "_arc_media_stub"
+	}
+	cdnBase := strings.TrimRight(opts.ImageCDNBase, "/")
+
+	for _, site := range opts.Sites {
+		postsTbl, metaTbl := blogTables(prefix, site.BlogID)
+		exists, err := s.tableExists(ctx, postsTbl)
+		if err != nil {
+			return sum, fmt.Errorf("check table %s: %w", postsTbl, err)
+		}
+		if !exists {
+			continue
+		}
+
+		var afterID int64
+		for {
+			if err := ctx.Err(); err != nil {
+				return sum, err
+			}
+
+			batchLimit := opts.BatchSize
+			if opts.Limit > 0 {
+				rem := int64(opts.Limit) - sum.RowsRead
+				if rem <= 0 {
+					return sum, nil
+				}
+				if int64(batchLimit) > rem {
+					batchLimit = int(rem)
+				}
+			}
+
+			stubJoin := ""
+			var args []any
+			args = append(args, "_wp_attached_file", idMetaKey)
+			if !opts.IncludeNonStubs {
+				stubJoin = fmt.Sprintf(`INNER JOIN %s ms ON ms.post_id = p.ID AND ms.meta_key = ? AND ms.meta_value = '1'`, metaTbl)
+				args = append(args, stubMetaKey)
+			}
+
+			q := fmt.Sprintf(`
+SELECT p.ID,
+       COALESCE(ma.meta_value, '') AS arc_id,
+       mf.meta_value               AS attached_file,
+       COALESCE(p.post_mime_type, ''),
+       COALESCE(CAST(p.post_date_gmt AS CHAR), ''),
+       COALESCE(CAST(p.post_modified_gmt AS CHAR), '')
+FROM %s p
+INNER JOIN %s mf ON mf.post_id = p.ID AND mf.meta_key = ?
+LEFT JOIN  %s ma ON ma.post_id = p.ID AND ma.meta_key = ?
+%s
+WHERE p.post_type = 'attachment'
+  AND p.ID > ?`, postsTbl, metaTbl, metaTbl, stubJoin)
+
+			args = append(args, afterID)
+			if opts.ModFrom != "" {
+				q += ` AND p.post_modified_gmt >= ?`
+				args = append(args, opts.ModFrom)
+			}
+			if opts.ModTo != "" {
+				q += ` AND p.post_modified_gmt <= ?`
+				args = append(args, opts.ModTo)
+			}
+			q += ` ORDER BY p.ID ASC LIMIT ?`
+			args = append(args, batchLimit)
+
+			rows, err := s.db.QueryContext(ctx, q, args...)
+			if err != nil {
+				return sum, fmt.Errorf("query %s (blog %d): %w", postsTbl, site.BlogID, err)
+			}
+
+			items := make([]store.SeedItem, 0, batchLimit)
+			count := 0
+			for rows.Next() {
+				count++
+				var wpID int64
+				var arcID, attached, mimeType, created, modified string
+				if err := rows.Scan(&wpID, &arcID, &attached, &mimeType, &created, &modified); err != nil {
+					rows.Close()
+					return sum, err
+				}
+				if wpID > afterID {
+					afterID = wpID
+				}
+
+				poolRel := config.PoolRelFromAttachedFile(attached)
+				if poolRel == "" {
+					sum.RowsSkipped++
+					continue
+				}
+				remoteID := strings.TrimSpace(arcID)
+				if remoteID == "" {
+					remoteID = poolRel
+				}
+				dlURL := cdnBase + "/" + strings.TrimLeft(poolRel, "/")
+				destRel := config.DestRelForBlog(site.BlogID, poolRel)
+
+				items = append(items, store.SeedItem{
+					RemoteID:   remoteID,
+					SourceType: "photo",
+					URL:        dlURL,
+					PoolRel:    poolRel,
+					MimeType:   strings.TrimSpace(mimeType),
+					RmtCreated: strings.TrimSpace(created),
+					RmtMod:     strings.TrimSpace(modified),
+					BlogID:     site.BlogID,
+					SiteSlug:   site.Slug,
+					WPPostID:   wpID,
+					DestRel:    destRel,
+				})
+				sum.RowsRead++
+			}
+			if err := rows.Close(); err != nil {
+				return sum, err
+			}
+			if err := rows.Err(); err != nil {
+				return sum, err
+			}
+
+			if len(items) > 0 {
+				st, err := emit(items)
+				if err != nil {
+					return sum, err
+				}
+				sum.AssetsNew += int64(st.AssetsInserted)
+				sum.PlacementsNew += int64(st.PlacementsNew)
+			}
+
+			if count < batchLimit {
+				break
+			}
+		}
+	}
+
+	return sum, nil
+}
+
+// MySQLMapOptions configures seeding from the `wp_arcxp_migration_map_post` table
+// (useful on staging before WordPress attachment stubs are generated).
+type MySQLMapOptions struct {
+	MapTable     string // default "wp_arcxp_migration_map_post"
+	PostType     string // default "photo"
+	ImageCDNBase string
+	TargetSite   config.Site // single target blog to attach placements to (optional: BlogID 0 = assets only)
+	ModFrom      string
+	ModTo        string
+	Limit        int
+	BatchSize    int
+}
+
+type arcPhotoPayload struct {
+	URL        string `json:"url"`
+	MimeType   string `json:"mime_type"`
+	Type       string `json:"type"`
+	Additional struct {
+		MimeType string `json:"mime_type"`
+	} `json:"additional_properties"`
+}
+
+// StreamMigrationMap reads photo records from `wp_arcxp_migration_map_post` via keyset pagination.
+func (s *MySQLSource) StreamMigrationMap(
+	ctx context.Context,
+	opts MySQLMapOptions,
+	emit func([]store.SeedItem) (store.SeedStats, error),
+) (MySQLSeedSummary, error) {
+	var sum MySQLSeedSummary
+	if opts.BatchSize <= 0 {
+		opts.BatchSize = 2000
+	}
+	table := opts.MapTable
+	if table == "" {
+		table = "wp_arcxp_migration_map_post"
+	}
+	postType := opts.PostType
+	if postType == "" {
+		postType = "photo"
+	}
+
+	var afterID int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return sum, err
+		}
+
+		batchLimit := opts.BatchSize
+		if opts.Limit > 0 {
+			rem := int64(opts.Limit) - sum.RowsRead
+			if rem <= 0 {
+				return sum, nil
+			}
+			if int64(batchLimit) > rem {
+				batchLimit = int(rem)
+			}
+		}
+
+		q := fmt.Sprintf(`
+SELECT id, remote_id, COALESCE(wp_id, 0), COALESCE(remote_data, ''),
+       COALESCE(CAST(rmt_created AS CHAR), ''), COALESCE(CAST(rmt_modified AS CHAR), '')
+FROM %s
+WHERE posttype = ? AND id > ?`, table)
+		args := []any{postType, afterID}
+		if opts.ModFrom != "" {
+			q += ` AND rmt_modified >= ?`
+			args = append(args, opts.ModFrom)
+		}
+		if opts.ModTo != "" {
+			q += ` AND rmt_modified <= ?`
+			args = append(args, opts.ModTo)
+		}
+		q += ` ORDER BY id ASC LIMIT ?`
+		args = append(args, batchLimit)
+
+		rows, err := s.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return sum, fmt.Errorf("query %s: %w", table, err)
+		}
+
+		items := make([]store.SeedItem, 0, batchLimit)
+		count := 0
+		for rows.Next() {
+			count++
+			var id, wpID int64
+			var remoteID, remoteData, created, modified string
+			if err := rows.Scan(&id, &remoteID, &wpID, &remoteData, &created, &modified); err != nil {
+				rows.Close()
+				return sum, err
+			}
+			if id > afterID {
+				afterID = id
+			}
+
+			var payload arcPhotoPayload
+			if remoteData != "" {
+				_ = json.Unmarshal([]byte(remoteData), &payload)
+			}
+			if payload.URL == "" {
+				sum.RowsSkipped++
+				continue
+			}
+			poolRel := poolRelFromURL(payload.URL)
+			if poolRel == "" {
+				sum.RowsSkipped++
+				continue
+			}
+			mimeType := payload.Additional.MimeType
+			if mimeType == "" {
+				mimeType = payload.MimeType
+			}
+
+			item := store.SeedItem{
+				RemoteID:   remoteID,
+				SourceType: "photo",
+				URL:        payload.URL,
+				PoolRel:    poolRel,
+				MimeType:   mimeType,
+				RmtCreated: created,
+				RmtMod:     modified,
+				WPPostID:   wpID,
+			}
+			if opts.TargetSite.BlogID > 0 {
+				item.BlogID = opts.TargetSite.BlogID
+				item.SiteSlug = opts.TargetSite.Slug
+				item.DestRel = config.DestRelForBlog(opts.TargetSite.BlogID, poolRel)
+			}
+			items = append(items, item)
+			sum.RowsRead++
+		}
+		if err := rows.Close(); err != nil {
+			return sum, err
+		}
+		if err := rows.Err(); err != nil {
+			return sum, err
+		}
+
+		if len(items) > 0 {
+			st, err := emit(items)
+			if err != nil {
+				return sum, err
+			}
+			sum.AssetsNew += int64(st.AssetsInserted)
+			sum.PlacementsNew += int64(st.PlacementsNew)
+		}
+		if count < batchLimit {
+			break
+		}
+	}
+
+	return sum, nil
+}
+
+func blogTables(prefix string, blogID int) (posts, postmeta string) {
+	if blogID <= 1 {
+		return prefix + "posts", prefix + "postmeta"
+	}
+	return fmt.Sprintf("%s%d_posts", prefix, blogID), fmt.Sprintf("%s%d_postmeta", prefix, blogID)
+}
+
+func (s *MySQLSource) tableExists(ctx context.Context, tableName string) (bool, error) {
+	var found string
+	err := s.db.QueryRowContext(ctx, `SHOW TABLES LIKE ?`, tableName).Scan(&found)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return found != "", nil
+}

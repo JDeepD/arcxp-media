@@ -1,0 +1,567 @@
+package downloader
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/time/rate"
+
+	"github.com/jdeepd/arcxp-media/internal/store"
+)
+
+// Options controls the HTTP/2 worker pool downloader.
+type Options struct {
+	PoolDir          string
+	BlogIDs          []int
+	SourceType       string
+	Concurrency      int
+	RPS              float64 // 0 = unlimited
+	MaxMbps          float64 // 0 = unlimited (megabits/sec)
+	MaxAttempts      int
+	Timeout          time.Duration
+	RetryFailed      bool
+	Force            bool
+	Limit            int // max assets to process in this run (0 = unlimited)
+	ClaimBatchSize   int
+	FlushBatchSize   int
+	ProgressInterval time.Duration
+	UserAgent        string
+	ProgressFn       func(Stats)
+	HTTPClient       *http.Client // optional override for tests
+}
+
+// Stats summarizes a download run.
+type Stats struct {
+	StartedAt    time.Time
+	Completed    int64
+	Existing     int64
+	Failed       int64
+	RateLimited  int64
+	BytesWritten int64
+	Elapsed      time.Duration
+}
+
+// Downloader runs a native Go HTTP/2 worker pool that populates pool/ and updates media.db.
+type Downloader struct {
+	st   *store.Store
+	opts Options
+
+	client       *http.Client
+	rpsLimiter   *rate.Limiter
+	byteLimiter  *rate.Limiter
+	backoffUntil atomic.Int64 // unix nanos; all workers wait until this passes on 429/503
+
+	completed    atomic.Int64
+	existing     atomic.Int64
+	failed       atomic.Int64
+	rateLimited  atomic.Int64
+	bytesWritten atomic.Int64
+}
+
+// New constructs a Downloader with sensible defaults.
+func New(st *store.Store, opts Options) *Downloader {
+	if opts.Concurrency <= 0 {
+		opts.Concurrency = 64
+	}
+	if opts.MaxAttempts <= 0 {
+		opts.MaxAttempts = 5
+	}
+	if opts.Timeout <= 0 {
+		opts.Timeout = 60 * time.Second
+	}
+	if opts.ClaimBatchSize <= 0 {
+		opts.ClaimBatchSize = opts.Concurrency * 8
+		if opts.ClaimBatchSize < 200 {
+			opts.ClaimBatchSize = 200
+		}
+		if opts.ClaimBatchSize > 2000 {
+			opts.ClaimBatchSize = 2000
+		}
+	}
+	if opts.FlushBatchSize <= 0 {
+		opts.FlushBatchSize = 250
+	}
+	if opts.ProgressInterval <= 0 {
+		opts.ProgressInterval = 5 * time.Second
+	}
+	if opts.UserAgent == "" {
+		opts.UserAgent = "arcxp-media/1.0"
+	}
+
+	client := opts.HTTPClient
+	if client == nil {
+		tr := &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   15 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          opts.Concurrency * 2,
+			MaxIdleConnsPerHost:   opts.Concurrency * 2,
+			MaxConnsPerHost:       opts.Concurrency * 2,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: opts.Timeout,
+			DisableCompression:    true, // keep raw image bytes & exact Content-Length
+		}
+		client = &http.Client{
+			Transport: tr,
+			Timeout:   opts.Timeout,
+		}
+	}
+
+	d := &Downloader{
+		st:     st,
+		opts:   opts,
+		client: client,
+	}
+	if opts.RPS > 0 {
+		burst := int(opts.RPS)
+		if burst < 1 {
+			burst = 1
+		}
+		d.rpsLimiter = rate.NewLimiter(rate.Limit(opts.RPS), burst)
+	}
+	if opts.MaxMbps > 0 {
+		bytesPerSec := (opts.MaxMbps * 1_000_000) / 8.0
+		burst := int(bytesPerSec)
+		if burst < 64*1024 {
+			burst = 64 * 1024
+		}
+		d.byteLimiter = rate.NewLimiter(rate.Limit(bytesPerSec), burst)
+	}
+	return d
+}
+
+// Run drains all matching assets until the queue is empty, limit is reached, or ctx is canceled.
+func (d *Downloader) Run(ctx context.Context) (Stats, error) {
+	started := time.Now()
+
+	if err := os.MkdirAll(d.opts.PoolDir, 0o755); err != nil {
+		return Stats{}, fmt.Errorf("create pool dir %q: %w", d.opts.PoolDir, err)
+	}
+
+	// Recover any rows left in_progress from an earlier interrupted run.
+	if _, err := d.st.RequeueInProgress(); err != nil {
+		return Stats{}, err
+	}
+
+	jobsCh := make(chan store.DownloadJob, d.opts.Concurrency*4)
+	resultsCh := make(chan store.DownloadResult, d.opts.Concurrency*4)
+
+	// Start periodic progress reporter.
+	progDone := make(chan struct{})
+	if d.opts.ProgressFn != nil {
+		go func() {
+			defer close(progDone)
+			t := time.NewTicker(d.opts.ProgressInterval)
+			defer t.Stop()
+			for {
+				select {
+				case <-t.C:
+					d.opts.ProgressFn(d.snapshot(started))
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+	} else {
+		close(progDone)
+	}
+
+	// Dedicated SQLite batch writer goroutine.
+	var writerErr error
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		writerErr = d.runResultWriter(resultsCh)
+	}()
+
+	// Worker pool.
+	var wg sync.WaitGroup
+	for i := 0; i < d.opts.Concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobsCh {
+				res := d.processOne(ctx, job)
+				resultsCh <- res
+			}
+		}()
+	}
+
+	// Producer loop: claim batches from SQLite until empty or canceled.
+	var producerErr error
+	var totalClaimed int
+	seenForce := make(map[string]bool)
+
+	for {
+		if ctx.Err() != nil {
+			break
+		}
+		claimLimit := d.opts.ClaimBatchSize
+		if d.opts.Limit > 0 {
+			rem := d.opts.Limit - totalClaimed
+			if rem <= 0 {
+				break
+			}
+			if claimLimit > rem {
+				claimLimit = rem
+			}
+		}
+
+		batch, err := d.st.ClaimDownloadBatch(
+			d.opts.BlogIDs,
+			d.opts.SourceType,
+			d.opts.MaxAttempts,
+			d.opts.RetryFailed,
+			d.opts.Force,
+			claimLimit,
+		)
+		if err != nil {
+			producerErr = err
+			break
+		}
+		if len(batch) == 0 {
+			break
+		}
+
+		pushed := 0
+		for _, job := range batch {
+			if d.opts.Force {
+				if seenForce[job.RemoteID] {
+					// Already redownloaded in this --force run; restore without looping.
+					resultsCh <- store.DownloadResult{
+						RemoteID: job.RemoteID,
+						Status:   store.AssetCompleted,
+					}
+					continue
+				}
+				seenForce[job.RemoteID] = true
+			}
+			select {
+			case jobsCh <- job:
+				totalClaimed++
+				pushed++
+			case <-ctx.Done():
+				// Requeue jobs we claimed but never dispatched.
+				resultsCh <- store.DownloadResult{
+					RemoteID: job.RemoteID,
+					Status:   store.AssetPending,
+				}
+			}
+		}
+		if pushed == 0 && d.opts.Force {
+			break
+		}
+	}
+
+	close(jobsCh)
+	wg.Wait()
+	close(resultsCh)
+	<-writerDone
+
+	// Ensure no rows stay stuck in_progress if we exited due to cancellation.
+	if ctx.Err() != nil {
+		_, _ = d.st.RequeueInProgress()
+	}
+
+	stats := d.snapshot(started)
+	if d.opts.ProgressFn != nil {
+		d.opts.ProgressFn(stats)
+	}
+
+	if producerErr != nil {
+		return stats, producerErr
+	}
+	if writerErr != nil {
+		return stats, writerErr
+	}
+	return stats, ctx.Err()
+}
+
+func (d *Downloader) snapshot(started time.Time) Stats {
+	return Stats{
+		StartedAt:    started,
+		Completed:    d.completed.Load(),
+		Existing:     d.existing.Load(),
+		Failed:       d.failed.Load(),
+		RateLimited:  d.rateLimited.Load(),
+		BytesWritten: d.bytesWritten.Load(),
+		Elapsed:      time.Since(started),
+	}
+}
+
+func (d *Downloader) runResultWriter(resultsCh <-chan store.DownloadResult) error {
+	buf := make([]store.DownloadResult, 0, d.opts.FlushBatchSize)
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+
+	flush := func() error {
+		if len(buf) == 0 {
+			return nil
+		}
+		if err := d.st.ApplyDownloadResults(buf); err != nil {
+			return err
+		}
+		buf = buf[:0]
+		return nil
+	}
+
+	for {
+		select {
+		case res, ok := <-resultsCh:
+			if !ok {
+				return flush()
+			}
+			buf = append(buf, res)
+			if len(buf) >= d.opts.FlushBatchSize {
+				if err := flush(); err != nil {
+					return err
+				}
+			}
+		case <-ticker.C:
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (d *Downloader) processOne(ctx context.Context, job store.DownloadJob) store.DownloadResult {
+	destPath := filepath.Join(d.opts.PoolDir, filepath.FromSlash(job.PoolRel))
+
+	// Fast-path: if file already exists with size > 0 on disk and not --force, mark completed.
+	if !d.opts.Force {
+		if info, err := os.Stat(destPath); err == nil && !info.IsDir() && info.Size() > 0 {
+			d.existing.Add(1)
+			d.completed.Add(1)
+			return store.DownloadResult{
+				RemoteID: job.RemoteID,
+				Status:   store.AssetCompleted,
+				FileSize: info.Size(),
+			}
+		}
+	}
+
+	if ctx.Err() != nil {
+		return store.DownloadResult{
+			RemoteID: job.RemoteID,
+			Status:   store.AssetPending,
+		}
+	}
+
+	// Wait for any global adaptive backoff triggered by 429/503.
+	if err := d.waitBackoff(ctx); err != nil {
+		return store.DownloadResult{RemoteID: job.RemoteID, Status: store.AssetPending}
+	}
+	if d.rpsLimiter != nil {
+		if err := d.rpsLimiter.Wait(ctx); err != nil {
+			return store.DownloadResult{RemoteID: job.RemoteID, Status: store.AssetPending}
+		}
+	}
+
+	size, statusCode, mimeType, etag, err := d.downloadFile(ctx, job.URL, destPath, job.Attempts)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return store.DownloadResult{
+				RemoteID: job.RemoteID,
+				Status:   store.AssetPending,
+			}
+		}
+		d.failed.Add(1)
+		return store.DownloadResult{
+			RemoteID:   job.RemoteID,
+			Status:     store.AssetFailed,
+			HTTPStatus: statusCode,
+			ErrMsg:     err.Error(),
+			IncAttempt: true,
+		}
+	}
+
+	d.completed.Add(1)
+	d.bytesWritten.Add(size)
+	return store.DownloadResult{
+		RemoteID:   job.RemoteID,
+		Status:     store.AssetCompleted,
+		HTTPStatus: statusCode,
+		FileSize:   size,
+		MimeType:   mimeType,
+		ETag:       etag,
+		IncAttempt: true,
+	}
+}
+
+func (d *Downloader) downloadFile(ctx context.Context, rawURL, destPath string, prevAttempts int) (int64, int, string, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return 0, 0, "", "", fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("User-Agent", d.opts.UserAgent)
+
+	resp, err := d.client.Do(req)
+	if err != nil {
+		return 0, 0, "", "", fmt.Errorf("http get: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+		d.rateLimited.Add(1)
+		wait := parseRetryAfter(resp.Header.Get("Retry-After"), prevAttempts)
+		d.extendBackoff(wait)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return 0, resp.StatusCode, "", "", fmt.Errorf("HTTP %d (backoff %s)", resp.StatusCode, wait.Round(time.Millisecond))
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return 0, resp.StatusCode, "", "", fmt.Errorf("HTTP %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+	}
+
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+		return 0, resp.StatusCode, "", "", fmt.Errorf("mkdir %q: %w", filepath.Dir(destPath), err)
+	}
+
+	partPath := destPath + ".part"
+	f, err := os.Create(partPath)
+	if err != nil {
+		return 0, resp.StatusCode, "", "", fmt.Errorf("create %q: %w", partPath, err)
+	}
+
+	var reader io.Reader = resp.Body
+	if d.byteLimiter != nil {
+		reader = &throttledReader{ctx: ctx, r: resp.Body, lim: d.byteLimiter}
+	}
+
+	n, copyErr := io.Copy(f, reader)
+	closeErr := f.Close()
+	if copyErr != nil {
+		_ = os.Remove(partPath)
+		return 0, resp.StatusCode, "", "", fmt.Errorf("read body: %w", copyErr)
+	}
+	if closeErr != nil {
+		_ = os.Remove(partPath)
+		return 0, resp.StatusCode, "", "", fmt.Errorf("close temp file: %w", closeErr)
+	}
+	if resp.ContentLength > 0 && n != resp.ContentLength {
+		_ = os.Remove(partPath)
+		return 0, resp.StatusCode, "", "", fmt.Errorf("truncated download: got %d bytes, expected %d", n, resp.ContentLength)
+	}
+	if n == 0 {
+		_ = os.Remove(partPath)
+		return 0, resp.StatusCode, "", "", fmt.Errorf("empty response body (0 bytes)")
+	}
+
+	if err := os.Rename(partPath, destPath); err != nil {
+		_ = os.Remove(partPath)
+		return 0, resp.StatusCode, "", "", fmt.Errorf("rename temp file: %w", err)
+	}
+
+	mimeType := strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0])
+	etag := strings.Trim(resp.Header.Get("ETag"), `"`)
+	return n, resp.StatusCode, mimeType, etag, nil
+}
+
+func (d *Downloader) extendBackoff(wait time.Duration) {
+	if wait <= 0 {
+		return
+	}
+	target := time.Now().Add(wait).UnixNano()
+	for {
+		cur := d.backoffUntil.Load()
+		if cur >= target {
+			return
+		}
+		if d.backoffUntil.CompareAndSwap(cur, target) {
+			return
+		}
+	}
+}
+
+func (d *Downloader) waitBackoff(ctx context.Context) error {
+	until := d.backoffUntil.Load()
+	if until == 0 {
+		return nil
+	}
+	wait := time.Until(time.Unix(0, until))
+	if wait <= 0 {
+		return nil
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func parseRetryAfter(hdr string, prevAttempts int) time.Duration {
+	hdr = strings.TrimSpace(hdr)
+	if hdr != "" {
+		if secs, err := strconv.Atoi(hdr); err == nil && secs > 0 {
+			d := time.Duration(secs) * time.Second
+			if d > 120*time.Second {
+				d = 120 * time.Second
+			}
+			return d
+		}
+		if t, err := http.ParseTime(hdr); err == nil {
+			if d := time.Until(t); d > 0 {
+				if d > 120*time.Second {
+					d = 120 * time.Second
+				}
+				return d
+			}
+		}
+	}
+	// Exponential backoff: 2s, 4s, 8s, 16s, 32s capped at 60s + jitter.
+	shift := prevAttempts
+	if shift < 0 {
+		shift = 0
+	}
+	if shift > 5 {
+		shift = 5
+	}
+	base := time.Duration(2<<shift) * time.Second
+	if base > 60*time.Second {
+		base = 60 * time.Second
+	}
+	jitter := time.Duration(rand.Int63n(int64(500 * time.Millisecond)))
+	return base + jitter
+}
+
+type throttledReader struct {
+	ctx context.Context
+	r   io.Reader
+	lim *rate.Limiter
+}
+
+func (tr *throttledReader) Read(p []byte) (int, error) {
+	// Cap single read to limiter burst so WaitN never fails with "exceeds burst".
+	maxChunk := tr.lim.Burst()
+	if len(p) > maxChunk {
+		p = p[:maxChunk]
+	}
+	n, err := tr.r.Read(p)
+	if n > 0 {
+		if waitErr := tr.lim.WaitN(tr.ctx, n); waitErr != nil {
+			return n, waitErr
+		}
+	}
+	return n, err
+}

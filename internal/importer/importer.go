@@ -1,0 +1,240 @@
+package importer
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/jdeepd/arcxp-media/internal/store"
+)
+
+// Runner executes a single `vip import media` invocation.
+type Runner interface {
+	Run(ctx context.Context, bin string, args []string, logWriter io.Writer) error
+}
+
+// ExecRunner invokes the real `vip` CLI binary.
+type ExecRunner struct{}
+
+// Run executes bin with args and streams combined stdout/stderr into logWriter.
+func (ExecRunner) Run(ctx context.Context, bin string, args []string, logWriter io.Writer) error {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Stdout = logWriter
+	cmd.Stderr = logWriter
+	return cmd.Run()
+}
+
+// Options configures sequential VIP media imports.
+type Options struct {
+	VIPApp            string // e.g. "my-app.production" (without leading @)
+	VIPBin            string // default "vip"
+	URLBase           string // optional public HTTPS base URL serving chunks; empty = pass local file path
+	LogsDir           string
+	BlogIDs           []int
+	ChunkName         string
+	Overwrite         bool
+	SaveErrorLog      bool
+	ExportErrorsJSON  bool
+	ExtraArgs         []string
+	MaxRetries        int
+	RetryDelay        time.Duration
+	ImportDelay       time.Duration
+	RetryFailed       bool
+	DeleteAfterImport bool
+	DryRun            bool
+	Runner            Runner
+	LogFn             func(format string, args ...any)
+}
+
+// Summary reports outcomes of an import run.
+type Summary struct {
+	ChunksTargeted int
+	ChunksImported int
+	ChunksFailed   int
+	ChunksDeleted  int
+}
+
+// Run sequentially imports packed zip chunks into WordPress VIP under an exclusive flock.
+func Run(ctx context.Context, st *store.Store, opts Options) (Summary, error) {
+	var sum Summary
+
+	app := strings.TrimPrefix(strings.TrimSpace(opts.VIPApp), "@")
+	if app == "" {
+		return sum, fmt.Errorf("--app (or ARCXP_MEDIA_VIP_APP) is required, e.g. my-app.production")
+	}
+	if opts.VIPBin == "" {
+		opts.VIPBin = "vip"
+	}
+	if opts.LogsDir == "" {
+		opts.LogsDir = "logs"
+	}
+	if opts.MaxRetries <= 0 {
+		opts.MaxRetries = 3
+	}
+	if opts.RetryDelay <= 0 {
+		opts.RetryDelay = 60 * time.Second
+	}
+	if opts.Runner == nil {
+		opts.Runner = ExecRunner{}
+	}
+	if opts.LogFn == nil {
+		opts.LogFn = func(string, ...any) {}
+	}
+
+	if err := os.MkdirAll(opts.LogsDir, 0o755); err != nil {
+		return sum, fmt.Errorf("create logs dir %q: %w", opts.LogsDir, err)
+	}
+
+	if !opts.DryRun {
+		lockPath := filepath.Join(opts.LogsDir, "import.lock")
+		lock, err := AcquireLock(lockPath)
+		if err != nil {
+			return sum, err
+		}
+		defer lock.Release()
+	}
+
+	chunks, err := st.ListChunksForImport(opts.BlogIDs, opts.ChunkName, opts.RetryFailed)
+	if err != nil {
+		return sum, err
+	}
+	sum.ChunksTargeted = len(chunks)
+	if len(chunks) == 0 {
+		return sum, nil
+	}
+
+	for idx, ch := range chunks {
+		if err := ctx.Err(); err != nil {
+			return sum, err
+		}
+
+		sourceArg := ch.FilePath
+		if opts.URLBase != "" {
+			sourceArg = strings.TrimRight(opts.URLBase, "/") + "/" + ch.ChunkName
+		} else if !opts.DryRun {
+			if _, err := os.Stat(ch.FilePath); err != nil {
+				msg := fmt.Sprintf("chunk file missing on disk: %s", ch.FilePath)
+				_ = st.UpdateChunkStatus(ch.ChunkName, store.ChunkFailed, false, msg, "")
+				sum.ChunksFailed++
+				return sum, fmt.Errorf("%s", msg)
+			}
+		}
+
+		args := buildVIPArgs(app, sourceArg, opts)
+		if opts.DryRun {
+			opts.LogFn("[dry-run] %s %s", opts.VIPBin, strings.Join(args, " "))
+			continue
+		}
+
+		var lastErr error
+		var lastLogPath string
+		succeeded := false
+
+		for attempt := 1; attempt <= opts.MaxRetries; attempt++ {
+			if err := ctx.Err(); err != nil {
+				return sum, err
+			}
+
+			ts := time.Now().UTC().Format("20060102-150405")
+			logPath := filepath.Join(opts.LogsDir, fmt.Sprintf("import_%s_a%d_%s.log", strings.TrimSuffix(ch.ChunkName, ".zip"), attempt, ts))
+			lastLogPath = logPath
+
+			if err := st.UpdateChunkStatus(ch.ChunkName, store.ChunkImporting, true, "", logPath); err != nil {
+				return sum, fmt.Errorf("mark chunk importing: %w", err)
+			}
+
+			opts.LogFn("[%d/%d] importing %s (attempt %d/%d, %d files) -> %s",
+				idx+1, len(chunks), ch.ChunkName, attempt, opts.MaxRetries, ch.FileCount, logPath)
+
+			logFile, err := os.Create(logPath)
+			if err != nil {
+				return sum, fmt.Errorf("create import log %q: %w", logPath, err)
+			}
+			_, _ = fmt.Fprintf(logFile, "# cmd: %s %s\n# started: %s\n\n", opts.VIPBin, strings.Join(args, " "), time.Now().UTC().Format(time.RFC3339))
+
+			runErr := opts.Runner.Run(ctx, opts.VIPBin, args, logFile)
+			_ = logFile.Close()
+
+			if runErr == nil {
+				succeeded = true
+				break
+			}
+			lastErr = runErr
+			opts.LogFn("chunk %s attempt %d failed: %v", ch.ChunkName, attempt, runErr)
+
+			if attempt < opts.MaxRetries {
+				if err := sleepCtx(ctx, opts.RetryDelay); err != nil {
+					_ = st.UpdateChunkStatus(ch.ChunkName, store.ChunkFailed, false, lastErr.Error(), lastLogPath)
+					return sum, err
+				}
+			}
+		}
+
+		if !succeeded {
+			errMsg := "vip import failed"
+			if lastErr != nil {
+				errMsg = lastErr.Error()
+			}
+			_ = st.UpdateChunkStatus(ch.ChunkName, store.ChunkFailed, false, errMsg, lastLogPath)
+			sum.ChunksFailed++
+			return sum, fmt.Errorf("chunk %s failed after %d attempts: %v (see %s)", ch.ChunkName, opts.MaxRetries, lastErr, lastLogPath)
+		}
+
+		if err := st.UpdateChunkStatus(ch.ChunkName, store.ChunkImported, false, "", lastLogPath); err != nil {
+			return sum, fmt.Errorf("mark chunk imported: %w", err)
+		}
+		sum.ChunksImported++
+		opts.LogFn("imported %s successfully", ch.ChunkName)
+
+		if opts.DeleteAfterImport && ch.FilePath != "" {
+			if err := os.Remove(ch.FilePath); err == nil {
+				_ = st.UpdateChunkStatus(ch.ChunkName, store.ChunkDeleted, false, "", lastLogPath)
+				sum.ChunksDeleted++
+				opts.LogFn("deleted local archive %s", ch.FilePath)
+			}
+		}
+
+		// Pause between chunks (VIP media import cooldown).
+		if idx < len(chunks)-1 && opts.ImportDelay > 0 {
+			if err := sleepCtx(ctx, opts.ImportDelay); err != nil {
+				return sum, err
+			}
+		}
+	}
+
+	return sum, nil
+}
+
+func buildVIPArgs(app, sourceArg string, opts Options) []string {
+	args := []string{"@" + app, "import", "media", sourceArg}
+	if opts.Overwrite {
+		args = append(args, "--overwriteExistingFiles")
+	}
+	if opts.SaveErrorLog {
+		args = append(args, "--saveErrorLog")
+	}
+	if opts.ExportErrorsJSON {
+		args = append(args, "--exportFileErrorsToJson")
+	}
+	args = append(args, opts.ExtraArgs...)
+	return args
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
