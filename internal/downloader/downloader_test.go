@@ -233,13 +233,11 @@ func TestDownloaderForceMultiBatchNoReclaimNoCorruption(t *testing.T) {
 
 func TestDownloaderForceLimitAndCancelPreserveState(t *testing.T) {
 	startedCh := make(chan struct{}, 10)
-	releaseCh := make(chan struct{})
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		startedCh <- struct{}{}
-		<-releaseCh
-		w.Header().Set("Content-Type", "image/jpeg")
-		_, _ = w.Write([]byte("new-bytes-123456"))
+		// Block until the client cancels the in-flight request so cancellation is deterministic.
+		<-r.Context().Done()
 	}))
 	defer srv.Close()
 
@@ -291,7 +289,6 @@ func TestDownloaderForceLimitAndCancelPreserveState(t *testing.T) {
 
 	<-startedCh
 	cancel()
-	close(releaseCh)
 
 	if err := <-doneCh; err == nil {
 		t.Fatalf("expected context canceled error")
