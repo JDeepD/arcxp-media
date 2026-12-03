@@ -40,6 +40,7 @@ func init() {
 		limit           int
 		batchSize       int
 		noBackup        bool
+		keepBackups     int
 	)
 
 	cmd := &cobra.Command{
@@ -84,6 +85,11 @@ Unless --no-backup is passed, an automatic SQLite snapshot is saved in backups/ 
 					return err
 				} else if bkPath != "" {
 					fmt.Fprintf(cmd.ErrOrStderr(), "backup saved: %s\n", bkPath)
+					if pruned, err := store.PruneBackups(cfg.BackupsDir, keepBackups); err != nil {
+						fmt.Fprintf(cmd.ErrOrStderr(), "warning: prune old backups: %v\n", err)
+					} else if pruned > 0 {
+						fmt.Fprintf(cmd.ErrOrStderr(), "pruned %d old backup(s) (keeping latest %d)\n", pruned, keepBackups)
+					}
 				}
 			}
 
@@ -226,6 +232,7 @@ Unless --no-backup is passed, an automatic SQLite snapshot is saved in backups/ 
 	f.IntVar(&limit, "limit", 0, "Maximum rows to seed (0 = unlimited)")
 	f.IntVar(&batchSize, "batch-size", 2000, "Rows per SQLite upsert transaction")
 	f.BoolVar(&noBackup, "no-backup", false, "Skip automatic pre-seed SQLite snapshot")
+	f.IntVar(&keepBackups, "keep-backups", cfg.KeepBackups, "Number of pre-seed SQLite snapshots to retain (0 = unlimited) (ARCXP_MEDIA_KEEP_BACKUPS)")
 
 	rootCmd.AddCommand(cmd)
 }

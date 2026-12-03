@@ -15,6 +15,7 @@ type Config struct {
 	ZipsDir      string
 	LogsDir      string
 	BackupsDir   string
+	KeepBackups  int
 	ImageCDNBase string
 	SitesFile    string
 
@@ -63,6 +64,7 @@ func FromEnv() Config {
 		ZipsDir:      envStr("ARCXP_MEDIA_ZIPS_DIR", "output_zips"),
 		LogsDir:      envStr("ARCXP_MEDIA_LOGS_DIR", "logs"),
 		BackupsDir:   envStr("ARCXP_MEDIA_BACKUPS_DIR", "backups"),
+		KeepBackups:  envInt("ARCXP_MEDIA_KEEP_BACKUPS", 5),
 		ImageCDNBase: strings.TrimRight(envStr("ARCXP_MEDIA_IMAGE_CDN", "https://cloudfront-us-east-1.images.arcpublishing.com"), "/"),
 		SitesFile:    envStr("ARCXP_MEDIA_SITES_FILE", ""),
 

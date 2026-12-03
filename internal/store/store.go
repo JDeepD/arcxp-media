@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -91,13 +92,80 @@ func (s *Store) Backup(backupDir, label string) (string, error) {
 	}
 	ts := time.Now().UTC().Format("20060102-150405")
 	dest := filepath.Join(backupDir, fmt.Sprintf("media-%s-%s.db", label, ts))
-	// Ensure no stale target exists.
-	_ = os.Remove(dest)
+	if _, err := os.Stat(dest); err == nil {
+		for i := 1; i < 1000; i++ {
+			cand := filepath.Join(backupDir, fmt.Sprintf("media-%s-%s-%d.db", label, ts, i))
+			if _, err := os.Stat(cand); os.IsNotExist(err) {
+				dest = cand
+				break
+			}
+		}
+	}
 
 	if _, err := s.db.Exec(`VACUUM INTO ?`, dest); err != nil {
 		return "", fmt.Errorf("sqlite backup to %q: %w", dest, err)
 	}
 	return dest, nil
+}
+
+// PruneBackups deletes old media-*.db snapshots in backupDir, keeping the `keep` newest.
+// When keep <= 0, pruning is disabled and 0 is returned. Unrelated files are never touched.
+func PruneBackups(backupDir string, keep int) (int, error) {
+	if keep <= 0 {
+		return 0, nil
+	}
+	entries, err := os.ReadDir(backupDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("read backup dir %q: %w", backupDir, err)
+	}
+
+	type bkFile struct {
+		path    string
+		name    string
+		modTime time.Time
+	}
+	var files []bkFile
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasPrefix(name, "media-") || !strings.HasSuffix(name, ".db") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		files = append(files, bkFile{
+			path:    filepath.Join(backupDir, name),
+			name:    name,
+			modTime: info.ModTime(),
+		})
+	}
+	if len(files) <= keep {
+		return 0, nil
+	}
+
+	// Sort newest first (ModTime descending, tie-break by name descending).
+	sort.Slice(files, func(i, j int) bool {
+		if !files[i].modTime.Equal(files[j].modTime) {
+			return files[i].modTime.After(files[j].modTime)
+		}
+		return files[i].name > files[j].name
+	})
+
+	removed := 0
+	for _, f := range files[keep:] {
+		if err := os.Remove(f.path); err != nil && !os.IsNotExist(err) {
+			return removed, fmt.Errorf("remove old backup %q: %w", f.path, err)
+		}
+		removed++
+	}
+	return removed, nil
 }
 
 func (s *Store) migrate() error {

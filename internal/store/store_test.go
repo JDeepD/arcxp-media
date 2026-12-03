@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestStoreLifecycleAndIdempotency(t *testing.T) {
@@ -318,5 +319,56 @@ func TestUpsertSeedBatchUpdatesMutableFieldsSafely(t *testing.T) {
 	}
 	if slug != "pilot" || wpID != 200 || destRel != "sites/2/myorg/DONE1.jpg" || zipChunk != "site02_old_chunk_0001.zip" {
 		t.Fatalf("DONE1 placement mismatch: slug=%q wp=%d dest=%q chunk=%q", slug, wpID, destRel, zipChunk)
+	}
+}
+
+func TestPruneBackupsKeepsNewestAndPreservesUnrelatedFiles(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	names := []string{
+		"media-pre-seed-20260101-000001.db",
+		"media-pre-seed-20260101-000002.db",
+		"media-pre-seed-20260101-000003.db",
+		"media-pre-seed-20260101-000004.db",
+		"media-pre-seed-20260101-000005.db",
+	}
+	for i, n := range names {
+		p := filepath.Join(dir, n)
+		if err := os.WriteFile(p, []byte("db"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mt := base.Add(time.Duration(i) * time.Minute)
+		if err := os.Chtimes(p, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Unrelated file must not be removed.
+	unrelated := filepath.Join(dir, "notes.txt")
+	if err := os.WriteFile(unrelated, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// keep=0 disables pruning.
+	if removed, err := PruneBackups(dir, 0); err != nil || removed != 0 {
+		t.Fatalf("PruneBackups(0): removed=%d err=%v", removed, err)
+	}
+
+	// keep=2 deletes the 3 oldest and retains the 2 newest + unrelated file.
+	removed, err := PruneBackups(dir, 2)
+	if err != nil || removed != 3 {
+		t.Fatalf("PruneBackups(2): removed=%d err=%v", removed, err)
+	}
+	for _, old := range names[:3] {
+		if _, err := os.Stat(filepath.Join(dir, old)); !os.IsNotExist(err) {
+			t.Errorf("expected old backup %s deleted", old)
+		}
+	}
+	for _, kept := range names[3:] {
+		if _, err := os.Stat(filepath.Join(dir, kept)); err != nil {
+			t.Errorf("expected newest backup %s retained: %v", kept, err)
+		}
+	}
+	if _, err := os.Stat(unrelated); err != nil {
+		t.Errorf("unrelated file was removed: %v", err)
 	}
 }
