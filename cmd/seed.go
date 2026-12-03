@@ -8,6 +8,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/jdeepd/arcxp-media/internal/config"
+	"github.com/jdeepd/arcxp-media/internal/lockfile"
 	"github.com/jdeepd/arcxp-media/internal/source"
 	"github.com/jdeepd/arcxp-media/internal/store"
 )
@@ -69,6 +70,12 @@ Unless --no-backup is passed, an automatic SQLite snapshot is saved in backups/ 
 				return err
 			}
 			defer st.Close()
+
+			lock, err := lockfile.AcquireForDB(st.Path(), "seed")
+			if err != nil {
+				return err
+			}
+			defer lock.Release()
 
 			if !noBackup {
 				if bkPath, err := st.Backup(cfg.BackupsDir, "pre-seed"); err != nil {

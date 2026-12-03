@@ -19,6 +19,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/jdeepd/arcxp-media/internal/config"
+	"github.com/jdeepd/arcxp-media/internal/lockfile"
 	"github.com/jdeepd/arcxp-media/internal/store"
 )
 
@@ -156,6 +157,14 @@ func New(st *store.Store, opts Options) *Downloader {
 // Run drains all matching assets until the queue is empty, limit is reached, or ctx is canceled.
 func (d *Downloader) Run(ctx context.Context) (Stats, error) {
 	started := time.Now()
+
+	// Prevent concurrent download processes against the same media.db from
+	// stomping in_progress rows or racing on pool files.
+	lock, err := lockfile.AcquireForDB(d.st.Path(), "download")
+	if err != nil {
+		return Stats{}, err
+	}
+	defer lock.Release()
 
 	if err := os.MkdirAll(d.opts.PoolDir, 0o755); err != nil {
 		return Stats{}, fmt.Errorf("create pool dir %q: %w", d.opts.PoolDir, err)
@@ -489,11 +498,11 @@ func (d *Downloader) downloadFile(ctx context.Context, rawURL, destPath string, 
 		return 0, resp.StatusCode, "", "", fmt.Errorf("mkdir %q: %w", filepath.Dir(destPath), err)
 	}
 
-	partPath := destPath + ".part"
-	f, err := os.Create(partPath)
+	f, err := os.CreateTemp(filepath.Dir(destPath), filepath.Base(destPath)+".*.part")
 	if err != nil {
-		return 0, resp.StatusCode, "", "", fmt.Errorf("create %q: %w", partPath, err)
+		return 0, resp.StatusCode, "", "", fmt.Errorf("create temp file for %q: %w", destPath, err)
 	}
+	partPath := f.Name()
 
 	var reader io.Reader = resp.Body
 	if d.opts.Timeout > 0 {
@@ -527,6 +536,7 @@ func (d *Downloader) downloadFile(ctx context.Context, rawURL, destPath string, 
 		return 0, resp.StatusCode, "", "", fmt.Errorf("empty response body (0 bytes)")
 	}
 
+	_ = os.Chmod(partPath, 0o644)
 	if err := os.Rename(partPath, destPath); err != nil {
 		_ = os.Remove(partPath)
 		return 0, resp.StatusCode, "", "", fmt.Errorf("rename temp file: %w", err)

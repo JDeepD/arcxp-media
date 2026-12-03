@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/jdeepd/arcxp-media/internal/config"
+	"github.com/jdeepd/arcxp-media/internal/lockfile"
 	"github.com/jdeepd/arcxp-media/internal/store"
 )
 
@@ -214,5 +215,31 @@ func TestPackRejectsUnsafePoolRel(t *testing.T) {
 	}
 	if len(sum.Sites) != 1 || sum.Sites[0].SkipReasons["unsafe-pool-path"] != 1 {
 		t.Fatalf("expected skip reason unsafe-pool-path, got %+v", sum.Sites)
+	}
+}
+
+func TestPackLockPreventsConcurrentRun(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "media.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	held, err := lockfile.AcquireForDB(dbPath, "pack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+
+	if _, err := Pack(context.Background(), st, Options{
+		PoolDir:     filepath.Join(dir, "pool"),
+		ZipsDir:     filepath.Join(dir, "zips"),
+		Sites:       config.DefaultSingleSite,
+		ChunkSizeMB: 10,
+		Validator:   NewValidator(2048, DefaultAllowExt, "", false),
+	}); err == nil || !strings.Contains(err.Error(), "already running") {
+		t.Fatalf("expected pack lock contention error, got %v", err)
 	}
 }

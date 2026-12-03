@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/jdeepd/arcxp-media/internal/config"
+	"github.com/jdeepd/arcxp-media/internal/lockfile"
 	"github.com/jdeepd/arcxp-media/internal/store"
 )
 
@@ -66,6 +67,11 @@ func Pack(ctx context.Context, st *store.Store, opts Options) (Summary, error) {
 		opts.LogFn = func(string, ...any) {}
 	}
 	if !opts.DryRun {
+		lock, err := lockfile.AcquireForDB(st.Path(), "pack")
+		if err != nil {
+			return Summary{}, err
+		}
+		defer lock.Release()
 		if err := os.MkdirAll(opts.ZipsDir, 0o755); err != nil {
 			return Summary{}, fmt.Errorf("create zips dir %q: %w", opts.ZipsDir, err)
 		}
@@ -301,13 +307,11 @@ func packSite(ctx context.Context, st *store.Store, site config.Site, opts Optio
 }
 
 func writeZipChunk(ctx context.Context, finalPath string, entries []plannedEntry, compression int) (int64, error) {
-	tmpPath := finalPath + ".tmp"
-	_ = os.Remove(tmpPath)
-
-	outFile, err := os.Create(tmpPath)
+	outFile, err := os.CreateTemp(filepath.Dir(finalPath), filepath.Base(finalPath)+".*.tmp")
 	if err != nil {
-		return 0, fmt.Errorf("create %q: %w", tmpPath, err)
+		return 0, fmt.Errorf("create temp zip for %q: %w", finalPath, err)
 	}
+	tmpPath := outFile.Name()
 
 	cleanup := func() {
 		_ = outFile.Close()
@@ -374,6 +378,7 @@ func writeZipChunk(ctx context.Context, finalPath string, entries []plannedEntry
 		return 0, fmt.Errorf("close zip file: %w", err)
 	}
 
+	_ = os.Chmod(tmpPath, 0o644)
 	if err := os.Rename(tmpPath, finalPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return 0, fmt.Errorf("rename zip to %q: %w", finalPath, err)

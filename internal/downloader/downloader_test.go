@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jdeepd/arcxp-media/internal/lockfile"
 	"github.com/jdeepd/arcxp-media/internal/store"
 )
 
@@ -526,7 +527,44 @@ func TestDownloaderSlowBodySucceedsButStalledBodyAndHeadersTimeout(t *testing.T)
 	}
 
 	// Verify stalled .part file was cleaned up.
-	if _, err := os.Stat(filepath.Join(poolDir, "myorg", "STALLED_BODY.jpg.part")); !os.IsNotExist(err) {
-		t.Fatalf("expected STALLED_BODY.jpg.part to be removed")
+	matches, _ := filepath.Glob(filepath.Join(poolDir, "myorg", "STALLED_BODY.jpg*.part"))
+	if len(matches) > 0 {
+		t.Fatalf("expected no leftover .part files, found: %v", matches)
+	}
+}
+
+func TestDownloaderLockPreventsConcurrentRunAndStomping(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "media.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_, _ = st.UpsertSeedBatch([]store.SeedItem{{
+		RemoteID: "INPROG1", URL: "https://cdn/myorg/a.jpg",
+		PoolRel: "myorg/a.jpg", BlogID: 1, SiteSlug: "main", DestRel: "myorg/a.jpg",
+	}})
+	_, _ = st.DB().Exec(`UPDATE assets SET status='in_progress' WHERE remote_id='INPROG1'`)
+
+	held, err := lockfile.AcquireForDB(dbPath, "download")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+
+	dl := New(st, Options{PoolDir: filepath.Join(dir, "pool"), Concurrency: 1})
+	if _, err := dl.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "already running") {
+		t.Fatalf("expected lock contention error, got %v", err)
+	}
+
+	// Verify the blocked run did NOT stomp the active run's in_progress row back to pending!
+	var status string
+	if err := st.DB().QueryRow(`SELECT status FROM assets WHERE remote_id='INPROG1'`).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != store.AssetInProgress {
+		t.Fatalf("blocked download stomped in_progress row to %q", status)
 	}
 }
