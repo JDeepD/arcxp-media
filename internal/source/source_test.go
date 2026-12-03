@@ -314,3 +314,14 @@ func TestDateBoundsInclusiveEndOfDayAndTimestampNormalization(t *testing.T) {
 		t.Fatalf("expected error for invalid date bound")
 	}
 }
+
+func TestOpenMySQLTunnelRequiresSSHHost(t *testing.T) {
+	_, err := OpenMySQL("user:pass@tcp(127.0.0.1:3306)/mydb", &SSHConfig{
+		Host:     "   ",
+		User:     "ops",
+		Password: "secret",
+	})
+	if err == nil || !strings.Contains(err.Error(), "--ssh-host") {
+		t.Fatalf("expected --ssh-host error when tunnel enabled with empty host, got: %v", err)
+	}
+}

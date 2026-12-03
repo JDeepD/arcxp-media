@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -37,20 +36,18 @@ type MySQLSource struct {
 	sshClient *ssh.Client
 }
 
-var (
-	sshDialMu  sync.Mutex
-	sshClients = make(map[string]*ssh.Client)
-)
-
-// OpenMySQL connects to MySQL/MariaDB. When sshCfg has a non-empty Host, the
-// TCP connection is tunneled through SSH without requiring manual `ssh -L`.
+// OpenMySQL connects to MySQL/MariaDB. When sshCfg is non-nil, the TCP connection
+// is tunneled through SSH without requiring manual `ssh -L` (and sshCfg.Host is required).
 func OpenMySQL(dsn string, sshCfg *SSHConfig) (*MySQLSource, error) {
 	if strings.TrimSpace(dsn) == "" {
 		return nil, fmt.Errorf("MySQL DSN is required (set ARCXP_MEDIA_MYSQL_DSN or --dsn)")
 	}
 
 	var client *ssh.Client
-	if sshCfg != nil && strings.TrimSpace(sshCfg.Host) != "" {
+	if sshCfg != nil {
+		if strings.TrimSpace(sshCfg.Host) == "" {
+			return nil, fmt.Errorf("--tunnel requires --ssh-host (or ARCXP_MEDIA_SSH_HOST)")
+		}
 		c, err := dialSSH(sshCfg)
 		if err != nil {
 			return nil, fmt.Errorf("ssh dial %s: %w", sshCfg.Host, err)
@@ -58,10 +55,6 @@ func OpenMySQL(dsn string, sshCfg *SSHConfig) (*MySQLSource, error) {
 		client = c
 
 		netName := fmt.Sprintf("arcxpssh-%d", time.Now().UnixNano())
-		sshDialMu.Lock()
-		sshClients[netName] = c
-		sshDialMu.Unlock()
-
 		mysql.RegisterDialContext(netName, func(ctx context.Context, addr string) (net.Conn, error) {
 			return c.Dial("tcp", addr)
 		})
