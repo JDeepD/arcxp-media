@@ -66,15 +66,7 @@ func init() {
 				db = st.DB()
 			}
 
-			upper := strings.ToUpper(sqlText)
-			isRead := strings.HasPrefix(upper, "SELECT") ||
-				strings.HasPrefix(upper, "WITH") ||
-				strings.HasPrefix(upper, "PRAGMA") ||
-				strings.HasPrefix(upper, "SHOW") ||
-				strings.HasPrefix(upper, "EXPLAIN") ||
-				strings.HasPrefix(upper, "DESCRIBE")
-
-			if !isRead {
+			if !isReadOnlyQuery(sqlText) {
 				res, err := db.ExecContext(cmd.Context(), sqlText)
 				if err != nil {
 					return err
@@ -169,4 +161,137 @@ func init() {
 	f.BoolVar(&sshInsecureHostKey, "ssh-insecure-host-key", cfg.SSHInsecureHostKey, "Disable SSH host key verification (INSECURE; use only when known_hosts is unavailable)")
 
 	rootCmd.AddCommand(cmd)
+}
+
+// isReadOnlyQuery classifies SQL statements for choosing QueryContext vs ExecContext.
+// Strips leading whitespace and SQL comments (-- and /* ... */), treats PRAGMA assignments
+// (containing '=') and CTE writes (WITH ... INSERT/UPDATE/DELETE/REPLACE) as writes.
+func isReadOnlyQuery(sqlText string) bool {
+	s := stripLeadingSQLComments(sqlText)
+	if s == "" {
+		return false
+	}
+
+	kw, rest := firstSQLKeyword(s)
+	switch kw {
+	case "SELECT", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "VALUES":
+		return true
+	case "PRAGMA":
+		// PRAGMA key = val is a mutating directive; PRAGMA key or PRAGMA fn(...) is read-only.
+		return !strings.Contains(rest, "=")
+	case "WITH":
+		return !cteHasTopLevelWrite(s)
+	default:
+		return false
+	}
+}
+
+func stripLeadingSQLComments(s string) string {
+	for {
+		s = strings.TrimSpace(s)
+		if strings.HasPrefix(s, "--") {
+			if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+				s = s[nl+1:]
+				continue
+			}
+			return ""
+		}
+		if strings.HasPrefix(s, "/*") {
+			if end := strings.Index(s[2:], "*/"); end >= 0 {
+				s = s[2+end+2:]
+				continue
+			}
+			return ""
+		}
+		return s
+	}
+}
+
+func firstSQLKeyword(s string) (kw, rest string) {
+	i := 0
+	for i < len(s) && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') || s[i] == '_') {
+		i++
+	}
+	return strings.ToUpper(s[:i]), strings.TrimSpace(s[i:])
+}
+
+// cteHasTopLevelWrite scans a WITH statement at parenthesis depth 0 (skipping comments and
+// string literals) and returns true if its main statement verb is INSERT/UPDATE/DELETE/REPLACE.
+func cteHasTopLevelWrite(s string) bool {
+	depth := 0
+	inSingle := false
+	inDouble := false
+	i := 0
+	for i < len(s) {
+		ch := s[i]
+		if inSingle {
+			if ch == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i += 2
+					continue
+				}
+				inSingle = false
+			}
+			i++
+			continue
+		}
+		if inDouble {
+			if ch == '"' {
+				if i+1 < len(s) && s[i+1] == '"' {
+					i += 2
+					continue
+				}
+				inDouble = false
+			}
+			i++
+			continue
+		}
+		if ch == '-' && i+1 < len(s) && s[i+1] == '-' {
+			if nl := strings.IndexByte(s[i:], '\n'); nl >= 0 {
+				i += nl + 1
+				continue
+			}
+			return false
+		}
+		if ch == '/' && i+1 < len(s) && s[i+1] == '*' {
+			if end := strings.Index(s[i+2:], "*/"); end >= 0 {
+				i += 2 + end + 2
+				continue
+			}
+			return false
+		}
+		switch ch {
+		case '\'':
+			inSingle = true
+			i++
+		case '"':
+			inDouble = true
+			i++
+		case '(':
+			depth++
+			i++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+			i++
+		default:
+			if depth == 0 && ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+				start := i
+				for i < len(s) && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') || s[i] == '_') {
+					i++
+				}
+				word := strings.ToUpper(s[start:i])
+				switch word {
+				case "INSERT", "UPDATE", "DELETE", "REPLACE":
+					return true
+				case "SELECT":
+					return false
+				}
+			} else {
+				i++
+			}
+		}
+	}
+	return false
 }
