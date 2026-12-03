@@ -49,6 +49,13 @@ INSERT INTO assets (
     remote_id, source_type, url, pool_rel, status, mime_type, rmt_created, rmt_modified, created_at, updated_at
 ) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
 ON CONFLICT(remote_id) DO UPDATE SET
+    source_type  = COALESCE(NULLIF(excluded.source_type, ''), assets.source_type),
+    url          = COALESCE(NULLIF(excluded.url, ''), assets.url),
+    pool_rel     = CASE
+        WHEN assets.status IN ('pending', 'failed') AND excluded.pool_rel != ''
+        THEN excluded.pool_rel
+        ELSE assets.pool_rel
+    END,
     mime_type    = COALESCE(NULLIF(assets.mime_type, ''), excluded.mime_type),
     rmt_created  = COALESCE(NULLIF(assets.rmt_created, ''), excluded.rmt_created),
     rmt_modified = CASE
@@ -68,7 +75,13 @@ INSERT INTO placements (
     remote_id, blog_id, site_slug, wp_post_id, dest_rel, created_at, updated_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(blog_id, remote_id) DO UPDATE SET
-    wp_post_id = COALESCE(placements.wp_post_id, excluded.wp_post_id),
+    site_slug  = COALESCE(NULLIF(excluded.site_slug, ''), placements.site_slug),
+    wp_post_id = COALESCE(NULLIF(excluded.wp_post_id, 0), placements.wp_post_id),
+    dest_rel   = CASE
+        WHEN (placements.zip_chunk IS NULL OR placements.zip_chunk LIKE 'SKIPPED:%') AND excluded.dest_rel != ''
+        THEN excluded.dest_rel
+        ELSE placements.dest_rel
+    END,
     updated_at = excluded.updated_at
 `)
 	if err != nil {

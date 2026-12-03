@@ -221,3 +221,102 @@ func TestClaimDownloadBatchQueryPlansUseCompositeIndex(t *testing.T) {
 		}
 	}
 }
+
+func TestUpsertSeedBatchUpdatesMutableFieldsSafely(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Seed two assets: PENDING1 (will stay pending) and DONE1 (will be completed + packed).
+	_, err = st.UpsertSeedBatch([]SeedItem{
+		{
+			RemoteID: "PENDING1", SourceType: "photo",
+			URL: "https://old-cdn/myorg/OLD1.jpg", PoolRel: "myorg/OLD1.jpg",
+			BlogID: 2, SiteSlug: "old-slug", WPPostID: 10, DestRel: "sites/2/myorg/OLD1.jpg",
+		},
+		{
+			RemoteID: "DONE1", SourceType: "photo",
+			URL: "https://old-cdn/myorg/DONE1.jpg", PoolRel: "myorg/DONE1.jpg",
+			BlogID: 2, SiteSlug: "old-slug", WPPostID: 20, DestRel: "sites/2/myorg/DONE1.jpg",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Mark DONE1 completed and packed into a sealed chunk.
+	if err := st.ApplyDownloadResults([]DownloadResult{{
+		RemoteID: "DONE1", Status: AssetCompleted, HTTPStatus: 200, FileSize: 1234, IncAttempt: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	cands, err := st.ListPackCandidates(2, 0, 10)
+	if err != nil || len(cands) != 1 {
+		t.Fatalf("ListPackCandidates: %+v err=%v", cands, err)
+	}
+	if err := st.CommitChunk(ChunkRecord{
+		ChunkName: "site02_old_chunk_0001.zip", BlogID: 2, SiteSlug: "old-slug", ChunkSeq: 1,
+		FilePath: "/tmp/c1.zip", FileCount: 1, TotalBytes: 1234, ZipBytes: 1300,
+	}, []int64{cands[0].PlacementID}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-seed both with updated URL, source_type, pool_rel, site_slug, wp_post_id, and dest_rel.
+	_, err = st.UpsertSeedBatch([]SeedItem{
+		{
+			RemoteID: "PENDING1", SourceType: "avatar",
+			URL: "https://new-cdn/myorg/NEW1.jpg", PoolRel: "myorg/NEW1.jpg",
+			BlogID: 2, SiteSlug: "pilot", WPPostID: 100, DestRel: "sites/2/myorg/NEW1.jpg",
+		},
+		{
+			RemoteID: "DONE1", SourceType: "avatar",
+			URL: "https://new-cdn/myorg/DONE1_NEW.jpg", PoolRel: "myorg/DONE1_NEW.jpg",
+			BlogID: 2, SiteSlug: "pilot", WPPostID: 200, DestRel: "sites/2/myorg/DONE1_NEW.jpg",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// PENDING1: url, source_type, pool_rel, site_slug, wp_post_id, dest_rel ALL updated; status remains pending.
+	var srcType, url, poolRel, status string
+	if err := st.DB().QueryRow(`SELECT source_type, url, pool_rel, status FROM assets WHERE remote_id='PENDING1'`).
+		Scan(&srcType, &url, &poolRel, &status); err != nil {
+		t.Fatal(err)
+	}
+	if srcType != "avatar" || url != "https://new-cdn/myorg/NEW1.jpg" || poolRel != "myorg/NEW1.jpg" || status != AssetPending {
+		t.Fatalf("PENDING1 asset mismatch: src=%q url=%q pool=%q status=%q", srcType, url, poolRel, status)
+	}
+
+	var slug, destRel string
+	var wpID int64
+	if err := st.DB().QueryRow(`SELECT site_slug, wp_post_id, dest_rel FROM placements WHERE blog_id=2 AND remote_id='PENDING1'`).
+		Scan(&slug, &wpID, &destRel); err != nil {
+		t.Fatal(err)
+	}
+	if slug != "pilot" || wpID != 100 || destRel != "sites/2/myorg/NEW1.jpg" {
+		t.Fatalf("PENDING1 placement mismatch: slug=%q wp=%d dest=%q", slug, wpID, destRel)
+	}
+
+	// DONE1: status stays completed, pool_rel stays original (protects file on disk),
+	// url/source_type/site_slug/wp_post_id update, packed dest_rel & zip_chunk stay untouched.
+	if err := st.DB().QueryRow(`SELECT source_type, url, pool_rel, status FROM assets WHERE remote_id='DONE1'`).
+		Scan(&srcType, &url, &poolRel, &status); err != nil {
+		t.Fatal(err)
+	}
+	if srcType != "avatar" || url != "https://new-cdn/myorg/DONE1_NEW.jpg" || poolRel != "myorg/DONE1.jpg" || status != AssetCompleted {
+		t.Fatalf("DONE1 asset mismatch: src=%q url=%q pool=%q status=%q", srcType, url, poolRel, status)
+	}
+
+	var zipChunk string
+	if err := st.DB().QueryRow(`SELECT site_slug, wp_post_id, dest_rel, COALESCE(zip_chunk,'') FROM placements WHERE blog_id=2 AND remote_id='DONE1'`).
+		Scan(&slug, &wpID, &destRel, &zipChunk); err != nil {
+		t.Fatal(err)
+	}
+	if slug != "pilot" || wpID != 200 || destRel != "sites/2/myorg/DONE1.jpg" || zipChunk != "site02_old_chunk_0001.zip" {
+		t.Fatalf("DONE1 placement mismatch: slug=%q wp=%d dest=%q chunk=%q", slug, wpID, destRel, zipChunk)
+	}
+}
