@@ -196,3 +196,68 @@ func TestDialSSHHostKeyVerification(t *testing.T) {
 	}
 	_ = cl4.Close()
 }
+
+func TestMultisiteWPNativeUploadsDoNotCollideInPool(t *testing.T) {
+	dir := t.TempDir()
+	manifestPath := filepath.Join(dir, "multisite.ndjson")
+	// 1-3: WP-native per-blog uploads (no remote_id) sharing relative path "2024/logo.jpg" across blogs 1, 2, 3.
+	// 4-5: Distinct remote_ids with site-scoped URLs under sites/2/ and sites/3/.
+	// 6-7: Shared Arc photo (same remote_id "ARC99") across blogs 2 and 3 MUST still deduplicate in pool/.
+	lines := `{"blog_id":1,"site_slug":"root","attached_file":"2024/logo.jpg"}
+{"blog_id":2,"site_slug":"pilot","attached_file":"2024/logo.jpg"}
+{"blog_id":3,"site_slug":"sub3","attached_file":"sites/3/2024/logo.jpg"}
+{"remote_id":"B2_BANNER","blog_id":2,"site_slug":"pilot","url":"https://pilot.example/wp-content/uploads/sites/2/2024/banner.jpg"}
+{"remote_id":"B3_BANNER","blog_id":3,"site_slug":"sub3","url":"https://sub3.example/wp-content/uploads/sites/3/2024/banner.jpg"}
+{"remote_id":"ARC99","blog_id":2,"site_slug":"pilot","attached_file":"sites/2/myorg/ARC99.JPG"}
+{"remote_id":"ARC99","blog_id":3,"site_slug":"sub3","attached_file":"sites/3/myorg/ARC99.JPG"}
+`
+	if err := os.WriteFile(manifestPath, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	reg, err := config.NewSiteRegistry([]config.Site{
+		{BlogID: 1, Slug: "root", Name: "Root"},
+		{BlogID: 2, Slug: "pilot", Name: "Pilot"},
+		{BlogID: 3, Slug: "sub3", Name: "Sub 3"},
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var items []store.SeedItem
+	_, err = StreamManifest(ManifestOptions{
+		Path:         manifestPath,
+		ImageCDNBase: "https://cdn.example",
+		Registry:     reg,
+	}, func(batch []store.SeedItem) (store.SeedStats, error) {
+		items = append(items, batch...)
+		return store.SeedStats{AssetsInserted: len(batch), PlacementsNew: len(batch)}, nil
+	})
+	if err != nil {
+		t.Fatalf("StreamManifest: %v", err)
+	}
+	if len(items) != 7 {
+		t.Fatalf("expected 7 items, got %d", len(items))
+	}
+
+	// WP-native uploads on blogs 1, 2, 3 must have distinct remote_ids and pool_rels.
+	if items[0].PoolRel != "2024/logo.jpg" || items[1].PoolRel != "sites/2/2024/logo.jpg" || items[2].PoolRel != "sites/3/2024/logo.jpg" {
+		t.Fatalf("WP-native pool_rels collided: [0]=%q [1]=%q [2]=%q", items[0].PoolRel, items[1].PoolRel, items[2].PoolRel)
+	}
+	if items[0].RemoteID == items[1].RemoteID || items[1].RemoteID == items[2].RemoteID || items[0].RemoteID == items[2].RemoteID {
+		t.Fatalf("WP-native remote_ids collided: [0]=%q [1]=%q [2]=%q", items[0].RemoteID, items[1].RemoteID, items[2].RemoteID)
+	}
+
+	// Site-scoped URLs with distinct remote_ids must keep distinct pool_rels.
+	if items[3].PoolRel != "sites/2/2024/banner.jpg" || items[4].PoolRel != "sites/3/2024/banner.jpg" {
+		t.Fatalf("site-scoped URL pool_rels collided: [3]=%q [4]=%q", items[3].PoolRel, items[4].PoolRel)
+	}
+
+	// Shared Arc photo with same remote_id across blogs 2 & 3 must still deduplicate to one pool_rel.
+	if items[5].PoolRel != "myorg/ARC99.JPG" || items[6].PoolRel != "myorg/ARC99.JPG" {
+		t.Fatalf("Arc shared photo did not deduplicate: [5]=%q [6]=%q", items[5].PoolRel, items[6].PoolRel)
+	}
+	if items[5].DestRel != "sites/2/myorg/ARC99.JPG" || items[6].DestRel != "sites/3/myorg/ARC99.JPG" {
+		t.Fatalf("Arc shared photo dest_rels wrong: [5]=%q [6]=%q", items[5].DestRel, items[6].DestRel)
+	}
+}

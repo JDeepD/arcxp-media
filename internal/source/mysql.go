@@ -305,17 +305,28 @@ WHERE p.post_type = 'attachment'
 					afterID = wpID
 				}
 
-				poolRel := config.PoolRelFromAttachedFile(attached)
-				if poolRel == "" {
-					sum.RowsSkipped++
-					continue
-				}
 				remoteID := strings.TrimSpace(arcID)
-				if remoteID == "" {
-					remoteID = poolRel
+				var poolRel, destRel string
+				if remoteID != "" {
+					// Arc-tracked attachment: deduplicate canonically across subsites.
+					poolRel = config.PoolRelFromAttachedFile(attached)
+					if poolRel == "" {
+						sum.RowsSkipped++
+						continue
+					}
+					destRel = config.DestRelForBlog(site.BlogID, poolRel)
+				} else {
+					// WP-native attachment without _arc_id: keep site-scoped pool path and
+					// remote_id so distinct subsites with identical sub-paths never collide.
+					destRel = config.DestRelForBlog(site.BlogID, attached)
+					if destRel == "" {
+						sum.RowsSkipped++
+						continue
+					}
+					poolRel = destRel
+					remoteID = fmt.Sprintf("blog%d:%s", site.BlogID, destRel)
 				}
 				dlURL := cdnBase + "/" + strings.TrimLeft(poolRel, "/")
-				destRel := config.DestRelForBlog(site.BlogID, poolRel)
 
 				items = append(items, store.SeedItem{
 					RemoteID:   remoteID,

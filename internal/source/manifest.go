@@ -201,19 +201,71 @@ func normalizeManifestRow(row ManifestRow, opts ManifestOptions) (store.SeedItem
 		return store.SeedItem{}, false, nil
 	}
 
+	remoteID := strings.TrimSpace(row.RemoteID)
+
 	// Derive canonical pool_rel (preserving exact filename & extension, no normalization).
-	poolRel := config.PoolRelFromAttachedFile(row.PoolRel)
-	if poolRel == "" {
-		poolRel = config.PoolRelFromAttachedFile(row.AttachedFile)
+	// Arc-tracked rows (with remote_id) deduplicate across subsites unless their explicit
+	// pool_rel or URL path is site-scoped (sites/<N>/...). WP-native rows without remote_id
+	// stay site-scoped so distinct per-blog uploads at the same relative path never collide.
+	var poolRel string
+	if strings.TrimSpace(row.PoolRel) != "" {
+		poolRel = config.SafeRelPath(row.PoolRel)
+		poolRel = strings.TrimPrefix(poolRel, "wp-content/uploads/")
+		poolRel = strings.TrimPrefix(poolRel, "uploads/")
+		poolRel = config.SafeRelPath(poolRel)
+		if poolRel == "" {
+			return store.SeedItem{}, false, nil // skip unsafe pool_rel (e.g. path traversal)
+		}
 	}
-	if poolRel == "" {
-		poolRel = config.PoolRelFromAttachedFile(row.DestRel)
+
+	var destRel string
+	if strings.TrimSpace(row.DestRel) != "" {
+		destRel = config.SafeRelPath(row.DestRel)
+		destRel = strings.TrimPrefix(destRel, "wp-content/uploads/")
+		destRel = strings.TrimPrefix(destRel, "uploads/")
+		destRel = config.SafeRelPath(destRel)
+		if destRel == "" {
+			return store.SeedItem{}, false, nil // skip unsafe dest_rel (e.g. path traversal)
+		}
 	}
-	if poolRel == "" && row.URL != "" {
-		poolRel = poolRelFromURL(row.URL)
-	}
-	if poolRel == "" {
-		return store.SeedItem{}, false, nil // skip malformed row with no path or URL
+
+	if remoteID == "" {
+		// Site-scoped WP-native row: preserve blog scoping in both dest_rel and pool_rel.
+		if destRel == "" {
+			rawPath := row.AttachedFile
+			if strings.TrimSpace(rawPath) == "" && row.URL != "" {
+				rawPath = siteScopedPathFromURL(row.URL)
+			}
+			destRel = config.DestRelForBlog(blogID, rawPath)
+		}
+		if destRel == "" {
+			return store.SeedItem{}, false, nil
+		}
+		if poolRel == "" {
+			poolRel = destRel
+		}
+		remoteID = fmt.Sprintf("blog%d:%s", blogID, destRel)
+	} else {
+		if poolRel == "" && row.URL != "" {
+			if urlPath := siteScopedPathFromURL(row.URL); strings.HasPrefix(urlPath, "sites/") {
+				poolRel = urlPath
+			}
+		}
+		if poolRel == "" {
+			poolRel = config.PoolRelFromAttachedFile(row.AttachedFile)
+		}
+		if poolRel == "" {
+			poolRel = config.PoolRelFromAttachedFile(destRel)
+		}
+		if poolRel == "" && row.URL != "" {
+			poolRel = poolRelFromURL(row.URL)
+		}
+		if poolRel == "" {
+			return store.SeedItem{}, false, nil // skip malformed row with no path or URL
+		}
+		if destRel == "" {
+			destRel = config.DestRelForBlog(blogID, poolRel)
+		}
 	}
 
 	// Derive download URL if omitted.
@@ -224,25 +276,6 @@ func normalizeManifestRow(row ManifestRow, opts ManifestOptions) (store.SeedItem
 			return store.SeedItem{}, false, fmt.Errorf("row missing url and image_cdn_base is empty")
 		}
 		dlURL = base + "/" + strings.TrimLeft(poolRel, "/")
-	}
-
-	// Derive dest_rel inside /wp-content/uploads/.
-	var destRel string
-	if strings.TrimSpace(row.DestRel) == "" {
-		destRel = config.DestRelForBlog(blogID, poolRel)
-	} else {
-		destRel = config.SafeRelPath(row.DestRel)
-		destRel = strings.TrimPrefix(destRel, "wp-content/uploads/")
-		destRel = strings.TrimPrefix(destRel, "uploads/")
-		destRel = config.SafeRelPath(destRel)
-		if destRel == "" {
-			return store.SeedItem{}, false, nil // skip unsafe dest_rel (e.g. path traversal)
-		}
-	}
-
-	remoteID := strings.TrimSpace(row.RemoteID)
-	if remoteID == "" {
-		remoteID = poolRel
 	}
 
 	srcType := strings.TrimSpace(row.SourceType)
@@ -263,6 +296,17 @@ func normalizeManifestRow(row ManifestRow, opts ManifestOptions) (store.SeedItem
 		WPPostID:   row.WPPostID,
 		DestRel:    destRel,
 	}, true, nil
+}
+
+func siteScopedPathFromURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	p := config.SafeRelPath(u.Path)
+	p = strings.TrimPrefix(p, "wp-content/uploads/")
+	p = strings.TrimPrefix(p, "uploads/")
+	return config.SafeRelPath(p)
 }
 
 func poolRelFromURL(raw string) string {
