@@ -208,6 +208,9 @@ func (s *MySQLSource) StreamWordPressStubs(
 	if prefix == "" {
 		prefix = "wp_"
 	}
+	if err := validateMySQLPrefix(prefix); err != nil {
+		return sum, err
+	}
 	idMetaKey := opts.IDMetaKey
 	if idMetaKey == "" {
 		idMetaKey = "_arc_id"
@@ -242,6 +245,8 @@ func (s *MySQLSource) StreamWordPressStubs(
 		if !exists {
 			continue
 		}
+		qPostsTbl := quoteMySQLIdent(postsTbl)
+		qMetaTbl := quoteMySQLIdent(metaTbl)
 
 		var afterID int64
 		for {
@@ -264,7 +269,7 @@ func (s *MySQLSource) StreamWordPressStubs(
 			var args []any
 			args = append(args, "_wp_attached_file", idMetaKey)
 			if !opts.IncludeNonStubs {
-				stubJoin = fmt.Sprintf(`INNER JOIN %s ms ON ms.post_id = p.ID AND ms.meta_key = ? AND ms.meta_value = '1'`, metaTbl)
+				stubJoin = fmt.Sprintf(`INNER JOIN %s ms ON ms.post_id = p.ID AND ms.meta_key = ? AND ms.meta_value = '1'`, qMetaTbl)
 				args = append(args, stubMetaKey)
 			}
 
@@ -280,7 +285,7 @@ INNER JOIN %s mf ON mf.post_id = p.ID AND mf.meta_key = ?
 LEFT JOIN  %s ma ON ma.post_id = p.ID AND ma.meta_key = ?
 %s
 WHERE p.post_type = 'attachment'
-  AND p.ID > ?`, postsTbl, metaTbl, metaTbl, stubJoin)
+  AND p.ID > ?`, qPostsTbl, qMetaTbl, qMetaTbl, stubJoin)
 
 			args = append(args, afterID)
 			if hasFrom {
@@ -412,6 +417,10 @@ func (s *MySQLSource) StreamMigrationMap(
 	if table == "" {
 		table = "wp_arcxp_migration_map_post"
 	}
+	qTable, err := validateAndQuoteMySQLTable(table)
+	if err != nil {
+		return sum, err
+	}
 	postType := opts.PostType
 	if postType == "" {
 		postType = "photo"
@@ -453,7 +462,7 @@ func (s *MySQLSource) StreamMigrationMap(
 SELECT id, remote_id, COALESCE(wp_id, 0), COALESCE(remote_data, ''),
        COALESCE(CAST(rmt_created AS CHAR), ''), COALESCE(CAST(rmt_modified AS CHAR), '')
 FROM %s
-WHERE posttype = ? AND id > ?`, table)
+WHERE posttype = ? AND id > ?`, qTable)
 		args := []any{postType, afterID}
 		if hasFrom {
 			q += ` AND rmt_modified >= ?`
@@ -549,6 +558,46 @@ func blogTables(prefix string, blogID int) (posts, postmeta string) {
 		return prefix + "posts", prefix + "postmeta"
 	}
 	return fmt.Sprintf("%s%d_posts", prefix, blogID), fmt.Sprintf("%s%d_postmeta", prefix, blogID)
+}
+
+func isValidMySQLIdentPart(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func validateMySQLPrefix(prefix string) error {
+	if !isValidMySQLIdentPart(prefix) {
+		return fmt.Errorf("invalid MySQL table prefix %q (only ASCII letters, digits, and underscores allowed)", prefix)
+	}
+	return nil
+}
+
+func validateAndQuoteMySQLTable(table string) (string, error) {
+	parts := strings.Split(table, ".")
+	if len(parts) < 1 || len(parts) > 2 {
+		return "", fmt.Errorf("invalid MySQL table name %q", table)
+	}
+	quoted := make([]string, len(parts))
+	for i, part := range parts {
+		if !isValidMySQLIdentPart(part) {
+			return "", fmt.Errorf("invalid MySQL table identifier %q (only ASCII letters, digits, underscores, and optional db.table allowed)", table)
+		}
+		quoted[i] = "`" + part + "`"
+	}
+	return strings.Join(quoted, "."), nil
+}
+
+func quoteMySQLIdent(ident string) string {
+	return "`" + ident + "`"
 }
 
 func (s *MySQLSource) tableExists(ctx context.Context, tableName string) (bool, error) {

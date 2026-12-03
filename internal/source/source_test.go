@@ -325,3 +325,33 @@ func TestOpenMySQLTunnelRequiresSSHHost(t *testing.T) {
 		t.Fatalf("expected --ssh-host error when tunnel enabled with empty host, got: %v", err)
 	}
 }
+
+func TestMySQLIdentifierValidation(t *testing.T) {
+	if err := validateMySQLPrefix("wp_"); err != nil {
+		t.Fatalf("expected valid prefix wp_, got %v", err)
+	}
+	if q, err := validateAndQuoteMySQLTable("wp_arcxp_migration_map_post"); err != nil || q != "`wp_arcxp_migration_map_post`" {
+		t.Fatalf("unexpected quoted table: q=%q err=%v", q, err)
+	}
+	if q, err := validateAndQuoteMySQLTable("mydb.wp_arcxp_migration_map_post"); err != nil || q != "`mydb`.`wp_arcxp_migration_map_post`" {
+		t.Fatalf("unexpected quoted db.table: q=%q err=%v", q, err)
+	}
+
+	bad := []string{
+		"",
+		"wp_; DROP TABLE wp_posts;--",
+		"wp_`posts",
+		"wp posts",
+		"a.b.c",
+		".wp_posts",
+		"wp_posts.",
+	}
+	for _, b := range bad {
+		if err := validateMySQLPrefix(b); err == nil {
+			t.Errorf("validateMySQLPrefix(%q) = nil, want error", b)
+		}
+		if _, err := validateAndQuoteMySQLTable(b); err == nil {
+			t.Errorf("validateAndQuoteMySQLTable(%q) = nil, want error", b)
+		}
+	}
+}
