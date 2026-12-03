@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/jdeepd/arcxp-media/internal/config"
 	"github.com/jdeepd/arcxp-media/internal/store"
@@ -59,6 +60,15 @@ func StreamManifest(opts ManifestOptions, emit func([]store.SeedItem) (store.See
 	var sum ManifestSummary
 	if opts.BatchSize <= 0 {
 		opts.BatchSize = 2000
+	}
+
+	fromBound, hasFrom, err := ParseDateBound(opts.ModFrom, false)
+	if err != nil {
+		return sum, fmt.Errorf("invalid --from: %w", err)
+	}
+	toBound, hasTo, err := ParseDateBound(opts.ModTo, true)
+	if err != nil {
+		return sum, fmt.Errorf("invalid --to: %w", err)
 	}
 
 	var rc io.ReadCloser
@@ -115,7 +125,7 @@ func StreamManifest(opts ManifestOptions, emit func([]store.SeedItem) (store.See
 			return sum, fmt.Errorf("manifest line %d: %w", lineNum, err)
 		}
 
-		item, ok, err := normalizeManifestRow(row, opts)
+		item, ok, err := normalizeManifestRow(row, opts, fromBound, hasFrom, toBound, hasTo)
 		if err != nil {
 			return sum, fmt.Errorf("manifest line %d: %w", lineNum, err)
 		}
@@ -145,7 +155,7 @@ func StreamManifest(opts ManifestOptions, emit func([]store.SeedItem) (store.See
 	return sum, nil
 }
 
-func normalizeManifestRow(row ManifestRow, opts ManifestOptions) (store.SeedItem, bool, error) {
+func normalizeManifestRow(row ManifestRow, opts ManifestOptions, fromBound time.Time, hasFrom bool, toBound time.Time, hasTo bool) (store.SeedItem, bool, error) {
 	// Resolve site (blog_id + slug).
 	blogID := row.BlogID
 	slug := strings.TrimSpace(row.SiteSlug)
@@ -193,12 +203,16 @@ func normalizeManifestRow(row ManifestRow, opts ManifestOptions) (store.SeedItem
 		return store.SeedItem{}, false, nil
 	}
 
-	// Filter by modified date range if requested.
-	if opts.ModFrom != "" && row.RmtModified != "" && row.RmtModified < opts.ModFrom {
-		return store.SeedItem{}, false, nil
-	}
-	if opts.ModTo != "" && row.RmtModified != "" && row.RmtModified > opts.ModTo {
-		return store.SeedItem{}, false, nil
+	// Filter by modified date range if requested (chronological UTC comparison).
+	if (hasFrom || hasTo) && strings.TrimSpace(row.RmtModified) != "" {
+		if modTime, _, ok := parseFlexibleTime(row.RmtModified); ok {
+			if hasFrom && modTime.Before(fromBound) {
+				return store.SeedItem{}, false, nil
+			}
+			if hasTo && modTime.After(toBound) {
+				return store.SeedItem{}, false, nil
+			}
+		}
 	}
 
 	remoteID := strings.TrimSpace(row.RemoteID)
@@ -289,8 +303,8 @@ func normalizeManifestRow(row ManifestRow, opts ManifestOptions) (store.SeedItem
 		URL:        dlURL,
 		PoolRel:    poolRel,
 		MimeType:   strings.TrimSpace(row.MimeType),
-		RmtCreated: strings.TrimSpace(row.RmtCreated),
-		RmtMod:     strings.TrimSpace(row.RmtModified),
+		RmtCreated: NormalizeTimestampUTC(row.RmtCreated),
+		RmtMod:     NormalizeTimestampUTC(row.RmtModified),
 		BlogID:     blogID,
 		SiteSlug:   slug,
 		WPPostID:   row.WPPostID,

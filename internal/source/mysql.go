@@ -224,6 +224,21 @@ func (s *MySQLSource) StreamWordPressStubs(
 		stubMetaKey = "_arc_media_stub"
 	}
 	cdnBase := strings.TrimRight(opts.ImageCDNBase, "/")
+	fromBound, hasFrom, err := ParseDateBound(opts.ModFrom, false)
+	if err != nil {
+		return sum, fmt.Errorf("invalid --from: %w", err)
+	}
+	toBound, hasTo, err := ParseDateBound(opts.ModTo, true)
+	if err != nil {
+		return sum, fmt.Errorf("invalid --to: %w", err)
+	}
+	var fromSQL, toSQL string
+	if hasFrom {
+		fromSQL = formatMySQLBound(fromBound)
+	}
+	if hasTo {
+		toSQL = formatMySQLBound(toBound)
+	}
 
 	for _, site := range opts.Sites {
 		postsTbl, metaTbl := blogTables(prefix, site.BlogID)
@@ -275,13 +290,13 @@ WHERE p.post_type = 'attachment'
   AND p.ID > ?`, postsTbl, metaTbl, metaTbl, stubJoin)
 
 			args = append(args, afterID)
-			if opts.ModFrom != "" {
+			if hasFrom {
 				q += ` AND p.post_modified_gmt >= ?`
-				args = append(args, opts.ModFrom)
+				args = append(args, fromSQL)
 			}
-			if opts.ModTo != "" {
+			if hasTo {
 				q += ` AND p.post_modified_gmt <= ?`
-				args = append(args, opts.ModTo)
+				args = append(args, toSQL)
 			}
 			q += ` ORDER BY p.ID ASC LIMIT ?`
 			args = append(args, batchLimit)
@@ -334,8 +349,8 @@ WHERE p.post_type = 'attachment'
 					URL:        dlURL,
 					PoolRel:    poolRel,
 					MimeType:   strings.TrimSpace(mimeType),
-					RmtCreated: strings.TrimSpace(created),
-					RmtMod:     strings.TrimSpace(modified),
+					RmtCreated: NormalizeTimestampUTC(created),
+					RmtMod:     NormalizeTimestampUTC(modified),
 					BlogID:     site.BlogID,
 					SiteSlug:   site.Slug,
 					WPPostID:   wpID,
@@ -408,6 +423,21 @@ func (s *MySQLSource) StreamMigrationMap(
 	if postType == "" {
 		postType = "photo"
 	}
+	fromBound, hasFrom, err := ParseDateBound(opts.ModFrom, false)
+	if err != nil {
+		return sum, fmt.Errorf("invalid --from: %w", err)
+	}
+	toBound, hasTo, err := ParseDateBound(opts.ModTo, true)
+	if err != nil {
+		return sum, fmt.Errorf("invalid --to: %w", err)
+	}
+	var fromSQL, toSQL string
+	if hasFrom {
+		fromSQL = formatMySQLBound(fromBound)
+	}
+	if hasTo {
+		toSQL = formatMySQLBound(toBound)
+	}
 
 	var afterID int64
 	for {
@@ -432,13 +462,13 @@ SELECT id, remote_id, COALESCE(wp_id, 0), COALESCE(remote_data, ''),
 FROM %s
 WHERE posttype = ? AND id > ?`, table)
 		args := []any{postType, afterID}
-		if opts.ModFrom != "" {
+		if hasFrom {
 			q += ` AND rmt_modified >= ?`
-			args = append(args, opts.ModFrom)
+			args = append(args, fromSQL)
 		}
-		if opts.ModTo != "" {
+		if hasTo {
 			q += ` AND rmt_modified <= ?`
-			args = append(args, opts.ModTo)
+			args = append(args, toSQL)
 		}
 		q += ` ORDER BY id ASC LIMIT ?`
 		args = append(args, batchLimit)
@@ -486,8 +516,8 @@ WHERE posttype = ? AND id > ?`, table)
 				URL:        payload.URL,
 				PoolRel:    poolRel,
 				MimeType:   mimeType,
-				RmtCreated: created,
-				RmtMod:     modified,
+				RmtCreated: NormalizeTimestampUTC(created),
+				RmtMod:     NormalizeTimestampUTC(modified),
 				WPPostID:   wpID,
 			}
 			if opts.TargetSite.BlogID > 0 {

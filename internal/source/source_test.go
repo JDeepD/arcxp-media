@@ -261,3 +261,56 @@ func TestMultisiteWPNativeUploadsDoNotCollideInPool(t *testing.T) {
 		t.Fatalf("Arc shared photo dest_rels wrong: [5]=%q [6]=%q", items[5].DestRel, items[6].DestRel)
 	}
 }
+
+func TestDateBoundsInclusiveEndOfDayAndTimestampNormalization(t *testing.T) {
+	// Verify YYYY-MM-DD --to includes the entire day and normalizes mixed MySQL/RFC3339 formats.
+	dir := t.TempDir()
+	manifestPath := filepath.Join(dir, "dates.ndjson")
+	lines := `{"remote_id":"D1","attached_file":"myorg/D1.jpg","rmt_modified":"2025-11-19 23:59:59"}
+{"remote_id":"D2","attached_file":"myorg/D2.jpg","rmt_modified":"2025-11-20 12:30:00"}
+{"remote_id":"D3","attached_file":"myorg/D3.jpg","rmt_modified":"2025-11-20T23:59:59Z"}
+{"remote_id":"D4","attached_file":"myorg/D4.jpg","rmt_modified":"2025-11-21T00:00:00Z"}
+{"remote_id":"D5","attached_file":"myorg/D5.jpg","rmt_modified":"2025-11-21T02:00:00+05:30"}
+`
+	if err := os.WriteFile(manifestPath, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var got []store.SeedItem
+	_, err := StreamManifest(ManifestOptions{
+		Path:         manifestPath,
+		ImageCDNBase: "https://cdn.example",
+		ModFrom:      "2025-11-20",
+		ModTo:        "2025-11-20",
+	}, func(batch []store.SeedItem) (store.SeedStats, error) {
+		got = append(got, batch...)
+		return store.SeedStats{AssetsInserted: len(batch), PlacementsNew: len(batch)}, nil
+	})
+	if err != nil {
+		t.Fatalf("StreamManifest: %v", err)
+	}
+	// D2 (12:30 UTC), D3 (23:59:59 UTC), and D5 (2025-11-20T20:30:00Z in UTC!) must all match 2025-11-20;
+	// D1 (Nov 19) and D4 (Nov 21 00:00Z) must be excluded.
+	if len(got) != 3 {
+		t.Fatalf("expected 3 matched rows on 2025-11-20, got %d: %+v", len(got), got)
+	}
+	if got[0].RemoteID != "D2" || got[0].RmtMod != "2025-11-20T12:30:00Z" {
+		t.Errorf("D2 mismatch: %+v", got[0])
+	}
+	if got[1].RemoteID != "D3" || got[1].RmtMod != "2025-11-20T23:59:59Z" {
+		t.Errorf("D3 mismatch: %+v", got[1])
+	}
+	if got[2].RemoteID != "D5" || got[2].RmtMod != "2025-11-20T20:30:00Z" {
+		t.Errorf("D5 timezone normalization mismatch: %+v", got[2])
+	}
+
+	// Verify MySQL bound formatting expands --to YYYY-MM-DD to end of day.
+	toT, ok, err := ParseDateBound("2025-11-20", true)
+	if err != nil || !ok || formatMySQLBound(toT) != "2025-11-20 23:59:59.999999" {
+		t.Fatalf("unexpected MySQL --to bound: t=%v ok=%v err=%v formatted=%q", toT, ok, err, formatMySQLBound(toT))
+	}
+	// Verify invalid date returns an error rather than silently mis-filtering.
+	if _, _, err := ParseDateBound("not-a-date", false); err == nil {
+		t.Fatalf("expected error for invalid date bound")
+	}
+}
