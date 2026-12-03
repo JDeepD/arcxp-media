@@ -25,11 +25,13 @@ type Config struct {
 	MySQLIDMetaKey   string
 	MySQLStubMetaKey string
 
-	SSHHost          string
-	SSHUser          string
-	SSHKeyPath       string
-	SSHKeyPassphrase string
-	SSHPassword      string
+	SSHHost            string
+	SSHUser            string
+	SSHKeyPath         string
+	SSHKeyPassphrase   string
+	SSHPassword        string
+	SSHKnownHosts      string
+	SSHInsecureHostKey bool
 
 	// Downloader
 	Concurrency int
@@ -70,11 +72,13 @@ func FromEnv() Config {
 		MySQLIDMetaKey:   envStr("ARCXP_MEDIA_MYSQL_ID_META_KEY", "_arc_id"),
 		MySQLStubMetaKey: envStr("ARCXP_MEDIA_MYSQL_STUB_META_KEY", "_arc_media_stub"),
 
-		SSHHost:          envStr("ARCXP_MEDIA_SSH_HOST", ""),
-		SSHUser:          envStr("ARCXP_MEDIA_SSH_USER", ""),
-		SSHKeyPath:       expandHome(envStr("ARCXP_MEDIA_SSH_KEY", "")),
-		SSHKeyPassphrase: envStr("ARCXP_MEDIA_SSH_KEY_PASSPHRASE", ""),
-		SSHPassword:      envStr("ARCXP_MEDIA_SSH_PASSWORD", ""),
+		SSHHost:            envStr("ARCXP_MEDIA_SSH_HOST", ""),
+		SSHUser:            envStr("ARCXP_MEDIA_SSH_USER", ""),
+		SSHKeyPath:         expandHome(envStr("ARCXP_MEDIA_SSH_KEY", "")),
+		SSHKeyPassphrase:   envStr("ARCXP_MEDIA_SSH_KEY_PASSPHRASE", ""),
+		SSHPassword:        envStr("ARCXP_MEDIA_SSH_PASSWORD", ""),
+		SSHKnownHosts:      expandHome(envStr("ARCXP_MEDIA_SSH_KNOWN_HOSTS", "")),
+		SSHInsecureHostKey: envBool("ARCXP_MEDIA_SSH_INSECURE_HOST_KEY", false),
 
 		Concurrency: envInt("ARCXP_MEDIA_CONCURRENCY", 64),
 		RPS:         envFloat("ARCXP_MEDIA_RPS", 0),
@@ -113,6 +117,18 @@ func envInt(key string, fallback int) int {
 		return fallback
 	}
 	return n
+}
+
+func envBool(key string, fallback bool) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	switch v {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
 }
 
 func envFloat(key string, fallback float64) float64 {

@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 
 	"github.com/jdeepd/arcxp-media/internal/config"
 	"github.com/jdeepd/arcxp-media/internal/store"
@@ -20,11 +22,13 @@ import (
 
 // SSHConfig describes an optional SSH bastion through which MySQL is dialed.
 type SSHConfig struct {
-	Host          string
-	User          string
-	KeyPath       string
-	KeyPassphrase string
-	Password      string
+	Host                  string
+	User                  string
+	KeyPath               string
+	KeyPassphrase         string
+	Password              string
+	KnownHostsPath        string // defaults to ~/.ssh/known_hosts
+	InsecureIgnoreHostKey bool   // explicit opt-in escape hatch; false by default
 }
 
 // MySQLSource wraps a MySQL/MariaDB connection (optionally tunneled over SSH).
@@ -125,6 +129,11 @@ func dialSSH(c *SSHConfig) (*ssh.Client, error) {
 		return nil, fmt.Errorf("no SSH auth provided (set ARCXP_MEDIA_SSH_KEY or ARCXP_MEDIA_SSH_PASSWORD)")
 	}
 
+	hostKeyCallback, err := buildHostKeyCallback(c)
+	if err != nil {
+		return nil, err
+	}
+
 	host := strings.TrimSpace(c.Host)
 	if !strings.Contains(host, ":") {
 		host += ":22"
@@ -132,10 +141,29 @@ func dialSSH(c *SSHConfig) (*ssh.Client, error) {
 	cfg := &ssh.ClientConfig{
 		User:            c.User,
 		Auth:            auths,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		HostKeyCallback: hostKeyCallback,
 		Timeout:         15 * time.Second,
 	}
 	return ssh.Dial("tcp", host, cfg)
+}
+
+func buildHostKeyCallback(c *SSHConfig) (ssh.HostKeyCallback, error) {
+	if c.InsecureIgnoreHostKey {
+		return ssh.InsecureIgnoreHostKey(), nil
+	}
+	khPath := strings.TrimSpace(c.KnownHostsPath)
+	if khPath == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return nil, fmt.Errorf("cannot resolve ~/.ssh/known_hosts (set --ssh-known-hosts or ARCXP_MEDIA_SSH_KNOWN_HOSTS)")
+		}
+		khPath = filepath.Join(home, ".ssh", "known_hosts")
+	}
+	cb, err := knownhosts.New(khPath)
+	if err != nil {
+		return nil, fmt.Errorf("load SSH known_hosts %q: %w (add host with ssh-keyscan or pass --ssh-known-hosts; --ssh-insecure-host-key disables verification)", khPath, err)
+	}
+	return cb, nil
 }
 
 func ensureDSNParam(dsn, key, value string) string {

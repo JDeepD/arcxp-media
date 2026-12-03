@@ -23,9 +23,11 @@ func init() {
 		useTunnel       bool
 		sshHost         string
 		sshUser         string
-		sshKey          string
-		sshPassphrase   string
-		sshPassword     string
+		sshKey             string
+		sshPassphrase      string
+		sshPassword        string
+		sshKnownHosts      string
+		sshInsecureHostKey bool
 		tablePrefix     string
 		mapTable        string
 		idMetaKey       string
@@ -120,11 +122,13 @@ Unless --no-backup is passed, an automatic SQLite snapshot is saved in backups/ 
 			var sshCfg *source.SSHConfig
 			if useTunnel {
 				sshCfg = &source.SSHConfig{
-					Host:          sshHost,
-					User:          sshUser,
-					KeyPath:       expandUserPath(sshKey),
-					KeyPassphrase: sshPassphrase,
-					Password:      sshPassword,
+					Host:                  sshHost,
+					User:                  sshUser,
+					KeyPath:               expandUserPath(sshKey),
+					KeyPassphrase:         sshPassphrase,
+					Password:              sshPassword,
+					KnownHostsPath:        expandUserPath(sshKnownHosts),
+					InsecureIgnoreHostKey: sshInsecureHostKey,
 				}
 			}
 			ms, err := source.OpenMySQL(mysqlDSN, sshCfg)
@@ -208,6 +212,8 @@ Unless --no-backup is passed, an automatic SQLite snapshot is saved in backups/ 
 	f.StringVar(&sshKey, "ssh-key", cfg.SSHKeyPath, "SSH private key path (ARCXP_MEDIA_SSH_KEY)")
 	f.StringVar(&sshPassphrase, "ssh-passphrase", cfg.SSHKeyPassphrase, "SSH key passphrase (ARCXP_MEDIA_SSH_KEY_PASSPHRASE)")
 	f.StringVar(&sshPassword, "ssh-password", cfg.SSHPassword, "SSH password (ARCXP_MEDIA_SSH_PASSWORD)")
+	f.StringVar(&sshKnownHosts, "ssh-known-hosts", cfg.SSHKnownHosts, "Path to SSH known_hosts file for host key verification (default ~/.ssh/known_hosts) (ARCXP_MEDIA_SSH_KNOWN_HOSTS)")
+	f.BoolVar(&sshInsecureHostKey, "ssh-insecure-host-key", cfg.SSHInsecureHostKey, "Disable SSH host key verification (INSECURE; use only when known_hosts is unavailable)")
 	f.StringVar(&tablePrefix, "table-prefix", cfg.MySQLTablePrefix, "WordPress table prefix (ARCXP_MEDIA_MYSQL_TABLE_PREFIX)")
 	f.StringVar(&mapTable, "map-table", cfg.MySQLMapTable, "Migration map table name for --source-mode map (ARCXP_MEDIA_MYSQL_MAP_TABLE)")
 	f.StringVar(&idMetaKey, "id-meta-key", cfg.MySQLIDMetaKey, "Postmeta key holding Arc ID (ARCXP_MEDIA_MYSQL_ID_META_KEY)")
