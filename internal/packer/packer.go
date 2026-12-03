@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 
 	"github.com/jdeepd/arcxp-media/internal/config"
@@ -135,9 +134,19 @@ func packSite(ctx context.Context, st *store.Store, site config.Site, opts Optio
 		return res, err
 	}
 
+	rawPacked, err := st.ListPackedDestRels(site.BlogID)
+	if err != nil {
+		return res, err
+	}
+	seenDest := make(map[string]bool, len(rawPacked))
+	for rel := range rawPacked {
+		if clean := config.SafeRelPath(rel); clean != "" {
+			seenDest[clean] = true
+		}
+	}
+
 	var curEntries []plannedEntry
 	var curBytes int64
-	seenEntry := make(map[string]bool)
 	var pendingSkips []store.SkippedPlacementUpdate
 
 	flushSkips := func() error {
@@ -173,7 +182,6 @@ func packSite(ctx context.Context, st *store.Store, site config.Site, opts Optio
 			nextSeq++
 			curEntries = curEntries[:0]
 			curBytes = 0
-			clear(seenEntry)
 			return nil
 		}
 
@@ -211,7 +219,6 @@ func packSite(ctx context.Context, st *store.Store, site config.Site, opts Optio
 		nextSeq++
 		curEntries = curEntries[:0]
 		curBytes = 0
-		clear(seenEntry)
 		return nil
 	}
 
@@ -235,13 +242,19 @@ func packSite(ctx context.Context, st *store.Store, site config.Site, opts Optio
 			if c.PlacementID > afterID {
 				afterID = c.PlacementID
 			}
+			cleanDest := config.SafeRelPath(c.DestRel)
 			poolPath, safeErr := config.SafeJoin(opts.PoolDir, c.PoolRel)
 			var size int64
 			var skipReason string
-			if safeErr != nil {
+			if cleanDest == "" {
+				skipReason = "unsafe-dest-path"
+			} else if safeErr != nil {
 				skipReason = "unsafe-pool-path"
 			} else {
 				size, skipReason = opts.Validator.Validate(c.DestRel, poolPath)
+			}
+			if skipReason == "" && seenDest[cleanDest] {
+				skipReason = "duplicate-dest"
 			}
 			if skipReason != "" {
 				res.FilesSkipped++
@@ -258,16 +271,7 @@ func packSite(ctx context.Context, st *store.Store, site config.Site, opts Optio
 				continue
 			}
 
-			zipEntry := "uploads/" + strings.TrimLeft(strings.ReplaceAll(c.DestRel, "\\", "/"), "/")
-			if seenEntry[zipEntry] {
-				// Avoid duplicate entry in the same archive by sealing first.
-				if err := flushSkips(); err != nil {
-					return res, err
-				}
-				if err := sealChunk(); err != nil {
-					return res, err
-				}
-			}
+			zipEntry := "uploads/" + cleanDest
 
 			// Seal current chunk if adding this file would exceed target size or file cap.
 			exceedsSize := len(curEntries) > 0 && (curBytes+size) > maxChunkBytes
@@ -281,7 +285,7 @@ func packSite(ctx context.Context, st *store.Store, site config.Site, opts Optio
 				}
 			}
 
-			seenEntry[zipEntry] = true
+			seenDest[cleanDest] = true
 			curEntries = append(curEntries, plannedEntry{
 				placementID: c.PlacementID,
 				poolPath:    poolPath,

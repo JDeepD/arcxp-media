@@ -243,3 +243,75 @@ func TestPackLockPreventsConcurrentRun(t *testing.T) {
 		t.Fatalf("expected pack lock contention error, got %v", err)
 	}
 }
+
+func TestPackMarksDuplicateDestRelSkippedAcrossRunAndDelta(t *testing.T) {
+	dir := t.TempDir()
+	poolDir := filepath.Join(dir, "pool")
+	zipsDir := filepath.Join(dir, "zips")
+	if err := os.MkdirAll(filepath.Join(poolDir, "myorg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(poolDir, "myorg", "SAME.jpg"), []byte("jpeg-bytes-123"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Two distinct remote_ids mapping to the exact same dest_rel on blog 1.
+	_, err = st.UpsertSeedBatch([]store.SeedItem{
+		{RemoteID: "R1", URL: "https://cdn/myorg/SAME.jpg", PoolRel: "myorg/SAME.jpg", BlogID: 1, SiteSlug: "main", DestRel: "myorg/SAME.jpg"},
+		{RemoteID: "R2", URL: "https://cdn/myorg/SAME.jpg", PoolRel: "myorg/SAME.jpg", BlogID: 1, SiteSlug: "main", DestRel: "myorg/SAME.jpg"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`UPDATE assets SET status='completed', file_size=14`); err != nil {
+		t.Fatal(err)
+	}
+
+	// First pack: R1 packed into chunk_0001.zip, R2 marked SKIPPED:duplicate-dest (no premature 2nd chunk).
+	sum1, err := Pack(context.Background(), st, Options{
+		PoolDir:     poolDir,
+		ZipsDir:     zipsDir,
+		Sites:       config.DefaultSingleSite,
+		ChunkSizeMB: 10,
+		Validator:   NewValidator(2048, DefaultAllowExt, "", false),
+	})
+	if err != nil {
+		t.Fatalf("first Pack: %v", err)
+	}
+	if sum1.ChunksPacked != 1 || sum1.FilesPacked != 1 || sum1.FilesSkipped != 1 {
+		t.Fatalf("expected 1 chunk, 1 packed, 1 skipped, got %+v", sum1)
+	}
+	if sum1.Sites[0].SkipReasons["duplicate-dest"] != 1 {
+		t.Fatalf("expected duplicate-dest skip reason, got %+v", sum1.Sites[0].SkipReasons)
+	}
+
+	// Delta seed a 3rd remote_id with the same dest_rel -> second Pack must also mark it SKIPPED:duplicate-dest.
+	_, err = st.UpsertSeedBatch([]store.SeedItem{
+		{RemoteID: "R3", URL: "https://cdn/myorg/SAME.jpg", PoolRel: "myorg/SAME.jpg", BlogID: 1, SiteSlug: "main", DestRel: "myorg/SAME.jpg"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`UPDATE assets SET status='completed', file_size=14 WHERE remote_id='R3'`); err != nil {
+		t.Fatal(err)
+	}
+	sum2, err := Pack(context.Background(), st, Options{
+		PoolDir:     poolDir,
+		ZipsDir:     zipsDir,
+		Sites:       config.DefaultSingleSite,
+		ChunkSizeMB: 10,
+		Validator:   NewValidator(2048, DefaultAllowExt, "", false),
+	})
+	if err != nil {
+		t.Fatalf("second Pack: %v", err)
+	}
+	if sum2.ChunksPacked != 0 || sum2.FilesPacked != 0 || sum2.FilesSkipped != 1 || sum2.Sites[0].SkipReasons["duplicate-dest"] != 1 {
+		t.Fatalf("expected delta duplicate skipped without new chunk, got %+v", sum2)
+	}
+}

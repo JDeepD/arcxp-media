@@ -471,6 +471,33 @@ LIMIT ?
 	return out, rows.Err()
 }
 
+// ListPackedDestRels returns the set of dest_rel paths already packed into a
+// non-skipped zip chunk for blogID so duplicate dest_rel placements are never
+// packed across chunks.
+func (s *Store) ListPackedDestRels(blogID int) (map[string]bool, error) {
+	rows, err := s.db.Query(`
+SELECT dest_rel
+FROM placements
+WHERE blog_id = ?
+  AND zip_chunk IS NOT NULL
+  AND zip_chunk NOT LIKE 'SKIPPED:%'
+`, blogID)
+	if err != nil {
+		return nil, fmt.Errorf("list packed dest_rels blog=%d: %w", blogID, err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]bool)
+	for rows.Next() {
+		var rel string
+		if err := rows.Scan(&rel); err != nil {
+			return nil, err
+		}
+		out[rel] = true
+	}
+	return out, rows.Err()
+}
+
 // NextChunkSeq returns the next monotonically increasing chunk number for blogID.
 func (s *Store) NextChunkSeq(blogID int) (int, error) {
 	var maxSeq int
