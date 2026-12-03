@@ -427,3 +427,106 @@ END;`); err != nil {
 		t.Fatal("downloader deadlocked after SQLite ApplyDownloadResults error")
 	}
 }
+
+func TestDownloaderSlowBodySucceedsButStalledBodyAndHeadersTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, _ := w.(http.Flusher)
+		switch r.URL.Path {
+		case "/myorg/SLOW_OK.jpg":
+			// Streams 8 chunks x 45ms = ~360ms total (> 180ms Timeout), making steady progress.
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.WriteHeader(http.StatusOK)
+			for i := 0; i < 8; i++ {
+				_, _ = w.Write([]byte("chunk-data-12345"))
+				if flusher != nil {
+					flusher.Flush()
+				}
+				select {
+				case <-time.After(45 * time.Millisecond):
+				case <-r.Context().Done():
+					return
+				}
+			}
+		case "/myorg/THROTTLED.jpg":
+			// Sends 200KB immediately; --max-mbps throttles it over >180ms locally.
+			w.Header().Set("Content-Type", "image/jpeg")
+			buf := make([]byte, 200*1024)
+			for i := range buf {
+				buf[i] = 'A'
+			}
+			_, _ = w.Write(buf)
+		case "/myorg/STALLED_BODY.jpg":
+			// Sends headers + initial bytes, then stalls indefinitely.
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.Header().Set("Content-Length", "10000")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("partial-start"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			<-r.Context().Done()
+		case "/myorg/STALLED_HDR.jpg":
+			// Never sends headers until request is canceled.
+			<-r.Context().Done()
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	poolDir := filepath.Join(dir, "pool")
+	st, err := store.Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_, err = st.UpsertSeedBatch([]store.SeedItem{
+		{RemoteID: "SLOW_OK", URL: srv.URL + "/myorg/SLOW_OK.jpg", PoolRel: "myorg/SLOW_OK.jpg", BlogID: 1, SiteSlug: "main", DestRel: "myorg/SLOW_OK.jpg"},
+		{RemoteID: "THROTTLED", URL: srv.URL + "/myorg/THROTTLED.jpg", PoolRel: "myorg/THROTTLED.jpg", BlogID: 1, SiteSlug: "main", DestRel: "myorg/THROTTLED.jpg"},
+		{RemoteID: "STALLED_BODY", URL: srv.URL + "/myorg/STALLED_BODY.jpg", PoolRel: "myorg/STALLED_BODY.jpg", BlogID: 1, SiteSlug: "main", DestRel: "myorg/STALLED_BODY.jpg"},
+		{RemoteID: "STALLED_HDR", URL: srv.URL + "/myorg/STALLED_HDR.jpg", PoolRel: "myorg/STALLED_HDR.jpg", BlogID: 1, SiteSlug: "main", DestRel: "myorg/STALLED_HDR.jpg"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Intentionally leave HTTPClient nil so Downloader builds its real production http.Client!
+	// Timeout is 200ms while SLOW_OK takes ~360ms and THROTTLED (at 2 Mbps = 250KB/s, 64KB burst) takes >500ms.
+	dl := New(st, Options{
+		PoolDir:     poolDir,
+		Concurrency: 4,
+		MaxMbps:     2.0,
+		Timeout:     200 * time.Millisecond,
+	})
+	stats, err := dl.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if stats.Completed != 2 || stats.Failed != 2 {
+		t.Fatalf("expected 2 completed and 2 failed, got %+v", stats)
+	}
+
+	// Verify DB statuses and error messages.
+	wantStatus := map[string]string{
+		"SLOW_OK":      store.AssetCompleted,
+		"THROTTLED":    store.AssetCompleted,
+		"STALLED_BODY": store.AssetFailed,
+		"STALLED_HDR":  store.AssetFailed,
+	}
+	for id, want := range wantStatus {
+		var status, errMsg string
+		if err := st.DB().QueryRow(`SELECT status, COALESCE(error, '') FROM assets WHERE remote_id = ?`, id).Scan(&status, &errMsg); err != nil {
+			t.Fatalf("query %s: %v", id, err)
+		}
+		if status != want {
+			t.Errorf("asset %s: status=%q (err=%q), want %q", id, status, errMsg, want)
+		}
+	}
+
+	// Verify stalled .part file was cleaned up.
+	if _, err := os.Stat(filepath.Join(poolDir, "myorg", "STALLED_BODY.jpg.part")); !os.IsNotExist(err) {
+		t.Fatalf("expected STALLED_BODY.jpg.part to be removed")
+	}
+}

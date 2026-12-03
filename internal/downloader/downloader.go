@@ -103,10 +103,14 @@ func New(st *store.Store, opts Options) *Downloader {
 
 	client := opts.HTTPClient
 	if client == nil {
+		dialTimeout := 15 * time.Second
+		if opts.Timeout < dialTimeout {
+			dialTimeout = opts.Timeout
+		}
 		tr := &http.Transport{
 			Proxy: http.ProxyFromEnvironment,
 			DialContext: (&net.Dialer{
-				Timeout:   15 * time.Second,
+				Timeout:   dialTimeout,
 				KeepAlive: 30 * time.Second,
 			}).DialContext,
 			ForceAttemptHTTP2:     true,
@@ -114,13 +118,15 @@ func New(st *store.Store, opts Options) *Downloader {
 			MaxIdleConnsPerHost:   opts.Concurrency * 2,
 			MaxConnsPerHost:       opts.Concurrency * 2,
 			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   15 * time.Second,
+			TLSHandshakeTimeout:   dialTimeout,
 			ResponseHeaderTimeout: opts.Timeout,
 			DisableCompression:    true, // keep raw image bytes & exact Content-Length
 		}
+		// Do NOT set client.Timeout here: it bounds the entire request+body duration and
+		// kills large or bandwidth-throttled (--max-mbps) transfers that are making progress.
+		// Stalled bodies are aborted per-read by idleTimeoutReader in downloadFile.
 		client = &http.Client{
 			Transport: tr,
-			Timeout:   opts.Timeout,
 		}
 	}
 
@@ -433,17 +439,38 @@ func (d *Downloader) processOne(ctx context.Context, job store.DownloadJob) stor
 }
 
 func (d *Downloader) downloadFile(ctx context.Context, rawURL, destPath string, prevAttempts int) (int64, int, string, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	reqCtx, reqCancel := context.WithCancel(ctx)
+	defer reqCancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return 0, 0, "", "", fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("User-Agent", d.opts.UserAgent)
 
+	// Guard response-header wait even when a custom HTTPClient (without ResponseHeaderTimeout) is injected.
+	var hdrTimedOut atomic.Bool
+	var hdrTimer *time.Timer
+	if d.opts.Timeout > 0 {
+		hdrTimer = time.AfterFunc(d.opts.Timeout, func() {
+			hdrTimedOut.Store(true)
+			reqCancel()
+		})
+	}
 	resp, err := d.client.Do(req)
+	if hdrTimer != nil {
+		hdrTimer.Stop()
+	}
 	if err != nil {
+		if hdrTimedOut.Load() && ctx.Err() == nil {
+			return 0, 0, "", "", fmt.Errorf("http get: response headers timed out after %s", d.opts.Timeout)
+		}
 		return 0, 0, "", "", fmt.Errorf("http get: %w", err)
 	}
 	defer resp.Body.Close()
+	if hdrTimedOut.Load() && ctx.Err() == nil {
+		return 0, 0, "", "", fmt.Errorf("http get: response headers timed out after %s", d.opts.Timeout)
+	}
 
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 		d.rateLimited.Add(1)
@@ -469,8 +496,16 @@ func (d *Downloader) downloadFile(ctx context.Context, rawURL, destPath string, 
 	}
 
 	var reader io.Reader = resp.Body
+	if d.opts.Timeout > 0 {
+		reader = &idleTimeoutReader{
+			parentCtx: ctx,
+			r:         reader,
+			timeout:   d.opts.Timeout,
+			cancel:    reqCancel,
+		}
+	}
 	if d.byteLimiter != nil {
-		reader = &throttledReader{ctx: ctx, r: resp.Body, lim: d.byteLimiter}
+		reader = &throttledReader{ctx: ctx, r: reader, lim: d.byteLimiter}
 	}
 
 	n, copyErr := io.Copy(f, reader)
@@ -570,6 +605,27 @@ func parseRetryAfter(hdr string, prevAttempts int) time.Duration {
 	}
 	jitter := time.Duration(rand.Int63n(int64(500 * time.Millisecond)))
 	return base + jitter
+}
+
+type idleTimeoutReader struct {
+	parentCtx context.Context
+	r         io.Reader
+	timeout   time.Duration
+	cancel    context.CancelFunc
+	stalled   atomic.Bool
+}
+
+func (ir *idleTimeoutReader) Read(p []byte) (int, error) {
+	timer := time.AfterFunc(ir.timeout, func() {
+		ir.stalled.Store(true)
+		ir.cancel()
+	})
+	n, err := ir.r.Read(p)
+	timer.Stop()
+	if err != nil && ir.stalled.Load() && ir.parentCtx.Err() == nil {
+		return n, fmt.Errorf("body read stalled after %s", ir.timeout)
+	}
+	return n, err
 }
 
 type throttledReader struct {

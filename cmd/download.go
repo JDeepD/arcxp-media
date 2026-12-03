@@ -103,7 +103,7 @@ Mbps throttling, and shared adaptive Retry-After backoff on 429/503 responses.`,
 	f.Float64Var(&rps, "rps", cfg.RPS, "Max HTTP requests per second, 0 = unlimited (ARCXP_MEDIA_RPS)")
 	f.Float64Var(&maxMbps, "max-mbps", cfg.MaxMbps, "Max download bandwidth in Mbps, 0 = unlimited (ARCXP_MEDIA_MAX_MBPS)")
 	f.IntVar(&maxAttempts, "max-attempts", cfg.MaxAttempts, "Max attempts when --retry-failed is set (ARCXP_MEDIA_MAX_ATTEMPTS)")
-	f.IntVar(&timeoutSec, "timeout", cfg.TimeoutSec, "Per-request HTTP timeout in seconds (ARCXP_MEDIA_TIMEOUT_SEC)")
+	f.IntVar(&timeoutSec, "timeout", cfg.TimeoutSec, "HTTP response-header and idle body-read timeout in seconds (ARCXP_MEDIA_TIMEOUT_SEC)")
 	f.BoolVar(&retryFailed, "retry-failed", false, "Also retry failed assets with attempts < --max-attempts")
 	f.BoolVar(&force, "force", false, "Re-download even completed/existing files (never use on routine deltas)")
 	f.IntVar(&limit, "limit", 0, "Maximum assets to download in this run (0 = unlimited)")
