@@ -160,6 +160,9 @@ func (d *Downloader) Run(ctx context.Context) (Stats, error) {
 		return Stats{}, err
 	}
 
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
 	jobsCh := make(chan store.DownloadJob, d.opts.Concurrency*4)
 	resultsCh := make(chan store.DownloadResult, d.opts.Concurrency*4)
 
@@ -174,7 +177,7 @@ func (d *Downloader) Run(ctx context.Context) (Stats, error) {
 				select {
 				case <-t.C:
 					d.opts.ProgressFn(d.snapshot(started))
-				case <-ctx.Done():
+				case <-runCtx.Done():
 					return
 				}
 			}
@@ -183,12 +186,13 @@ func (d *Downloader) Run(ctx context.Context) (Stats, error) {
 		close(progDone)
 	}
 
-	// Dedicated SQLite batch writer goroutine.
+	// Dedicated SQLite batch writer goroutine. On write failure it cancels runCtx
+	// and keeps draining resultsCh until closed so workers/producer never deadlock.
 	var writerErr error
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
-		writerErr = d.runResultWriter(resultsCh)
+		writerErr = d.runResultWriter(resultsCh, cancelRun)
 	}()
 
 	// Worker pool.
@@ -198,7 +202,7 @@ func (d *Downloader) Run(ctx context.Context) (Stats, error) {
 		go func() {
 			defer wg.Done()
 			for job := range jobsCh {
-				res := d.processOne(ctx, job)
+				res := d.processOne(runCtx, job)
 				resultsCh <- res
 			}
 		}()
@@ -211,7 +215,7 @@ func (d *Downloader) Run(ctx context.Context) (Stats, error) {
 	var cursor store.ClaimCursor
 
 	for {
-		if ctx.Err() != nil {
+		if runCtx.Err() != nil {
 			break
 		}
 		claimLimit := d.opts.ClaimBatchSize
@@ -236,6 +240,7 @@ func (d *Downloader) Run(ctx context.Context) (Stats, error) {
 		)
 		if err != nil {
 			producerErr = err
+			cancelRun()
 			break
 		}
 		if len(batch) == 0 {
@@ -249,10 +254,14 @@ func (d *Downloader) Run(ctx context.Context) (Stats, error) {
 		}
 
 		for _, job := range batch {
+			if runCtx.Err() != nil {
+				resultsCh <- restoreJobResult(job)
+				continue
+			}
 			select {
 			case jobsCh <- job:
 				totalClaimed++
-			case <-ctx.Done():
+			case <-runCtx.Done():
 				// Restore jobs we claimed but never dispatched without clobbering metadata.
 				resultsCh <- restoreJobResult(job)
 			}
@@ -263,9 +272,11 @@ func (d *Downloader) Run(ctx context.Context) (Stats, error) {
 	wg.Wait()
 	close(resultsCh)
 	<-writerDone
+	cancelRun()
+	<-progDone
 
-	// Ensure no rows stay stuck in_progress if we exited due to cancellation.
-	if ctx.Err() != nil {
+	// Ensure no rows stay stuck in_progress if we exited due to caller cancellation.
+	if ctx.Err() != nil && writerErr == nil {
 		_, _ = d.st.RequeueInProgress()
 	}
 
@@ -274,11 +285,11 @@ func (d *Downloader) Run(ctx context.Context) (Stats, error) {
 		d.opts.ProgressFn(stats)
 	}
 
-	if producerErr != nil {
-		return stats, producerErr
-	}
 	if writerErr != nil {
 		return stats, writerErr
+	}
+	if producerErr != nil {
+		return stats, producerErr
 	}
 	return stats, ctx.Err()
 }
@@ -307,37 +318,48 @@ func (d *Downloader) snapshot(started time.Time) Stats {
 	}
 }
 
-func (d *Downloader) runResultWriter(resultsCh <-chan store.DownloadResult) error {
+func (d *Downloader) runResultWriter(resultsCh <-chan store.DownloadResult, cancelRun context.CancelFunc) error {
 	buf := make([]store.DownloadResult, 0, d.opts.FlushBatchSize)
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
-	flush := func() error {
+	var firstErr error
+	flush := func() bool {
 		if len(buf) == 0 {
-			return nil
+			return true
 		}
 		if err := d.st.ApplyDownloadResults(buf); err != nil {
-			return err
+			firstErr = err
+			buf = buf[:0]
+			cancelRun()
+			return false
 		}
 		buf = buf[:0]
-		return nil
+		return true
+	}
+
+	drain := func() error {
+		for range resultsCh {
+		}
+		return firstErr
 	}
 
 	for {
 		select {
 		case res, ok := <-resultsCh:
 			if !ok {
-				return flush()
+				flush()
+				return firstErr
 			}
 			buf = append(buf, res)
 			if len(buf) >= d.opts.FlushBatchSize {
-				if err := flush(); err != nil {
-					return err
+				if !flush() {
+					return drain()
 				}
 			}
 		case <-ticker.C:
-			if err := flush(); err != nil {
-				return err
+			if !flush() {
+				return drain()
 			}
 		}
 	}

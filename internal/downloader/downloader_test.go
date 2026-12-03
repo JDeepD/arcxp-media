@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -354,5 +355,75 @@ func TestDownloaderRejectsPathTraversalPoolRel(t *testing.T) {
 	}
 	if _, err := os.Stat(escapedTarget); !os.IsNotExist(err) {
 		t.Fatalf("traversal wrote file outside poolDir: %s", escapedTarget)
+	}
+}
+
+func TestDownloaderWriterErrorDoesNotDeadlock(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write([]byte("image-bytes-1234567890"))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	poolDir := filepath.Join(dir, "pool")
+	st, err := store.Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Seed far more rows than resultsCh buffer (Concurrency*4 = 16) so a broken writer
+	// would immediately deadlock workers and producer if resultsCh stopped draining.
+	const total = 120
+	items := make([]store.SeedItem, 0, total)
+	for i := 0; i < total; i++ {
+		id := fmt.Sprintf("W%03d", i)
+		items = append(items, store.SeedItem{
+			RemoteID: id,
+			URL:      srv.URL + "/myorg/" + id + ".jpg",
+			PoolRel:  "myorg/" + id + ".jpg",
+			BlogID:   1,
+			SiteSlug: "main",
+			DestRel:  "myorg/" + id + ".jpg",
+		})
+	}
+	if _, err := st.UpsertSeedBatch(items); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate SQLite write error (e.g. disk full) on ApplyDownloadResults.
+	if _, err := st.DB().Exec(`
+CREATE TRIGGER fail_completed_updates
+BEFORE UPDATE OF status ON assets
+WHEN NEW.status = 'completed'
+BEGIN
+    SELECT RAISE(ABORT, 'simulated disk full');
+END;`); err != nil {
+		t.Fatal(err)
+	}
+
+	dl := New(st, Options{
+		PoolDir:        poolDir,
+		Concurrency:    4,
+		ClaimBatchSize: 60,
+		FlushBatchSize: 2,
+		Timeout:        5 * time.Second,
+		HTTPClient:     srv.Client(),
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := dl.Run(context.Background())
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "simulated disk full") {
+			t.Fatalf("expected simulated disk full error, got: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("downloader deadlocked after SQLite ApplyDownloadResults error")
 	}
 }
