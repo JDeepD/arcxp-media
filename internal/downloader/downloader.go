@@ -425,12 +425,15 @@ func (d *Downloader) processOne(ctx context.Context, job store.DownloadJob) stor
 			return restoreJobResult(job)
 		}
 		d.failed.Add(1)
+		// Rate-limited (429/503) responses are CDN throttling, not asset failures:
+		// do not consume retry attempts so valid assets are never stranded.
+		incAttempt := statusCode != http.StatusTooManyRequests && statusCode != http.StatusServiceUnavailable
 		return store.DownloadResult{
 			RemoteID:   job.RemoteID,
 			Status:     store.AssetFailed,
 			HTTPStatus: statusCode,
 			ErrMsg:     err.Error(),
-			IncAttempt: true,
+			IncAttempt: incAttempt,
 		}
 	}
 
@@ -481,16 +484,26 @@ func (d *Downloader) downloadFile(ctx context.Context, rawURL, destPath string, 
 		return 0, 0, "", "", fmt.Errorf("http get: response headers timed out after %s", d.opts.Timeout)
 	}
 
+	var errBodyReader io.Reader = resp.Body
+	if d.opts.Timeout > 0 {
+		errBodyReader = &idleTimeoutReader{
+			parentCtx: ctx,
+			r:         resp.Body,
+			timeout:   d.opts.Timeout,
+			cancel:    reqCancel,
+		}
+	}
+
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 		d.rateLimited.Add(1)
 		wait := parseRetryAfter(resp.Header.Get("Retry-After"), prevAttempts)
 		d.extendBackoff(wait)
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_, _ = io.Copy(io.Discard, io.LimitReader(errBodyReader, 4096))
 		return 0, resp.StatusCode, "", "", fmt.Errorf("HTTP %d (backoff %s)", resp.StatusCode, wait.Round(time.Millisecond))
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_, _ = io.Copy(io.Discard, io.LimitReader(errBodyReader, 4096))
 		return 0, resp.StatusCode, "", "", fmt.Errorf("HTTP %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
 	}
 

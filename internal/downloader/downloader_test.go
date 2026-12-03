@@ -568,3 +568,77 @@ func TestDownloaderLockPreventsConcurrentRunAndStomping(t *testing.T) {
 		t.Fatalf("blocked download stomped in_progress row to %q", status)
 	}
 }
+
+func TestDownloaderRateLimitDoesNotConsumeAttempts(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		if n <= 4 {
+			if n%2 == 1 {
+				w.WriteHeader(http.StatusTooManyRequests)
+			} else {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write([]byte("finally-succeeded"))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	poolDir := filepath.Join(dir, "pool")
+	st, err := store.Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_, _ = st.UpsertSeedBatch([]store.SeedItem{{
+		RemoteID: "RL1", URL: srv.URL + "/myorg/RL1.jpg",
+		PoolRel: "myorg/RL1.jpg", BlogID: 1, SiteSlug: "main", DestRel: "myorg/RL1.jpg",
+	}})
+
+	// MaxAttempts is only 2, yet 4 consecutive 429/503 responses must NOT strand RL1.
+	for round := 1; round <= 4; round++ {
+		dl := New(st, Options{
+			PoolDir:     poolDir,
+			Concurrency: 1,
+			MaxAttempts: 2,
+			RetryFailed: round > 1,
+			Timeout:     5 * time.Second,
+			HTTPClient:  srv.Client(),
+		})
+		stats, err := dl.Run(context.Background())
+		if err != nil {
+			t.Fatalf("round %d: %v", round, err)
+		}
+		if stats.RateLimited != 1 || stats.Failed != 1 {
+			t.Fatalf("round %d: expected rate_limited=1 failed=1, got %+v", round, stats)
+		}
+		var attempts int
+		if err := st.DB().QueryRow(`SELECT attempts FROM assets WHERE remote_id='RL1'`).Scan(&attempts); err != nil {
+			t.Fatal(err)
+		}
+		if attempts != 0 {
+			t.Fatalf("round %d: expected attempts=0 after 429/503, got %d", round, attempts)
+		}
+	}
+
+	// 5th round succeeds despite MaxAttempts=2 because 429/503 never burned attempts.
+	dlFinal := New(st, Options{
+		PoolDir:     poolDir,
+		Concurrency: 1,
+		MaxAttempts: 2,
+		RetryFailed: true,
+		Timeout:     5 * time.Second,
+		HTTPClient:  srv.Client(),
+	})
+	stats, err := dlFinal.Run(context.Background())
+	if err != nil {
+		t.Fatalf("final round: %v", err)
+	}
+	if stats.Completed != 1 || stats.Failed != 0 {
+		t.Fatalf("expected RL1 to recover on 5th round, got %+v", stats)
+	}
+}
