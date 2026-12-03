@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -197,14 +198,82 @@ func BlogIDs(sites []Site) []int {
 	return ids
 }
 
+// SafeRelPath cleans a relative slash-separated path and rejects path traversal
+// (".." segments), NUL bytes, and Windows drive prefixes. Leading slashes are trimmed.
+// Returns "" if the path is empty or unsafe.
+func SafeRelPath(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" || strings.ContainsRune(p, 0) {
+		return ""
+	}
+	p = strings.ReplaceAll(p, "\\", "/")
+	p = strings.TrimLeft(p, "/")
+	if p == "" {
+		return ""
+	}
+	for i, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return ""
+		}
+		if i == 0 && len(seg) >= 2 && seg[1] == ':' && isASCIILetter(seg[0]) {
+			return ""
+		}
+	}
+	p = path.Clean(p)
+	if p == "" || p == "." || p == "/" || p == ".." || strings.HasPrefix(p, "../") || strings.HasPrefix(p, "/") {
+		return ""
+	}
+	return p
+}
+
+// SafeJoin joins rel under baseDir and guarantees the resulting path stays strictly
+// inside baseDir. Rejects empty paths, absolute paths, NUL bytes, Windows drive prefixes,
+// and any ".." traversal segment.
+func SafeJoin(baseDir, rel string) (string, error) {
+	trimmed := strings.TrimSpace(rel)
+	if trimmed == "" {
+		return "", fmt.Errorf("empty relative path")
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", fmt.Errorf("path contains NUL byte")
+	}
+	slashed := strings.ReplaceAll(trimmed, "\\", "/")
+	if strings.HasPrefix(slashed, "/") {
+		return "", fmt.Errorf("absolute path not allowed: %q", rel)
+	}
+	clean := SafeRelPath(slashed)
+	if clean == "" {
+		return "", fmt.Errorf("unsafe relative path: %q", rel)
+	}
+
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve base dir %q: %w", baseDir, err)
+	}
+	joinedAbs := filepath.Join(absBase, filepath.FromSlash(clean))
+	relCheck, err := filepath.Rel(absBase, joinedAbs)
+	if err != nil || relCheck == "." || relCheck == ".." ||
+		strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) ||
+		filepath.IsAbs(relCheck) {
+		return "", fmt.Errorf("path %q escapes base directory", rel)
+	}
+	return filepath.Join(baseDir, filepath.FromSlash(clean)), nil
+}
+
+func isASCIILetter(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
 // PoolRelFromAttachedFile normalizes a WordPress _wp_attached_file value into a
 // canonical relative path inside pool/ without altering filename or extension.
 // Example: "/myorg/ABC.JPG" -> "myorg/ABC.JPG"
 // Example: "sites/2/myorg/ABC.JPG" -> "myorg/ABC.JPG"
+// Returns "" for empty or unsafe paths (e.g. containing ".." traversal segments).
 func PoolRelFromAttachedFile(attached string) string {
-	p := strings.TrimSpace(attached)
-	p = strings.ReplaceAll(p, "\\", "/")
-	p = strings.TrimLeft(p, "/")
+	p := SafeRelPath(attached)
+	if p == "" {
+		return ""
+	}
 	if strings.HasPrefix(p, "wp-content/uploads/") {
 		p = strings.TrimPrefix(p, "wp-content/uploads/")
 	}
@@ -219,11 +288,7 @@ func PoolRelFromAttachedFile(attached string) string {
 			}
 		}
 	}
-	p = path.Clean(p)
-	if p == "." || p == "/" {
-		return ""
-	}
-	return strings.TrimLeft(p, "/")
+	return SafeRelPath(p)
 }
 
 // DestRelForBlog builds the path inside /wp-content/uploads/ for a blog.

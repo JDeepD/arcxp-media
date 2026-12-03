@@ -307,3 +307,52 @@ func TestDownloaderForceLimitAndCancelPreserveState(t *testing.T) {
 		}
 	}
 }
+
+func TestDownloaderRejectsPathTraversalPoolRel(t *testing.T) {
+	var httpHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpHits.Add(1)
+		_, _ = w.Write([]byte("evil-payload"))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	poolDir := filepath.Join(dir, "pool")
+	escapedTarget := filepath.Join(dir, "escaped.jpg")
+
+	st, err := store.Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Insert malicious pool_rel directly into SQLite (simulating tampered DB or legacy row).
+	_, err = st.UpsertSeedBatch([]store.SeedItem{
+		{RemoteID: "EVIL1", URL: srv.URL + "/a.jpg", PoolRel: "../escaped.jpg", BlogID: 1, SiteSlug: "main", DestRel: "myorg/a.jpg"},
+		{RemoteID: "EVIL2", URL: srv.URL + "/b.jpg", PoolRel: "/etc/passwd", BlogID: 1, SiteSlug: "main", DestRel: "myorg/b.jpg"},
+		{RemoteID: "EVIL3", URL: srv.URL + "/c.jpg", PoolRel: "myorg/../../escaped.jpg", BlogID: 1, SiteSlug: "main", DestRel: "myorg/c.jpg"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dl := New(st, Options{
+		PoolDir:     poolDir,
+		Concurrency: 2,
+		Timeout:     5 * time.Second,
+		HTTPClient:  srv.Client(),
+	})
+	stats, err := dl.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if stats.Failed != 3 || stats.Completed != 0 {
+		t.Fatalf("expected 3 failed / 0 completed, got %+v", stats)
+	}
+	if httpHits.Load() != 0 {
+		t.Fatalf("expected 0 HTTP requests for traversal paths, got %d", httpHits.Load())
+	}
+	if _, err := os.Stat(escapedTarget); !os.IsNotExist(err) {
+		t.Fatalf("traversal wrote file outside poolDir: %s", escapedTarget)
+	}
+}

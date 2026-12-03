@@ -227,13 +227,17 @@ func normalizeManifestRow(row ManifestRow, opts ManifestOptions) (store.SeedItem
 	}
 
 	// Derive dest_rel inside /wp-content/uploads/.
-	destRel := strings.TrimLeft(strings.ReplaceAll(strings.TrimSpace(row.DestRel), "\\", "/"), "/")
-	if destRel == "" {
+	var destRel string
+	if strings.TrimSpace(row.DestRel) == "" {
 		destRel = config.DestRelForBlog(blogID, poolRel)
 	} else {
-		// Strip accidental leading wp-content/uploads/ or uploads/
+		destRel = config.SafeRelPath(row.DestRel)
 		destRel = strings.TrimPrefix(destRel, "wp-content/uploads/")
 		destRel = strings.TrimPrefix(destRel, "uploads/")
+		destRel = config.SafeRelPath(destRel)
+		if destRel == "" {
+			return store.SeedItem{}, false, nil // skip unsafe dest_rel (e.g. path traversal)
+		}
 	}
 
 	remoteID := strings.TrimSpace(row.RemoteID)

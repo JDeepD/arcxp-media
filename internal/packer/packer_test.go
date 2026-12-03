@@ -170,3 +170,49 @@ func TestPackMultisiteVIPRulesAndZipStructure(t *testing.T) {
 		t.Fatalf("expected monotonic chunk 0002: %v", err)
 	}
 }
+
+func TestPackRejectsUnsafePoolRel(t *testing.T) {
+	dir := t.TempDir()
+	poolDir := filepath.Join(dir, "pool")
+	zipsDir := filepath.Join(dir, "zips")
+	if err := os.MkdirAll(poolDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Place a secret file outside poolDir that "../secret.jpg" would reach without SafeJoin.
+	if err := os.WriteFile(filepath.Join(dir, "secret.jpg"), []byte("top-secret-outside-pool"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_, err = st.UpsertSeedBatch([]store.SeedItem{
+		{RemoteID: "ESC", URL: "https://cdn/x.jpg", PoolRel: "../secret.jpg", BlogID: 1, SiteSlug: "main", DestRel: "myorg/secret.jpg"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`UPDATE assets SET status='completed', file_size=23`); err != nil {
+		t.Fatal(err)
+	}
+
+	sum, err := Pack(context.Background(), st, Options{
+		PoolDir:     poolDir,
+		ZipsDir:     zipsDir,
+		Sites:       config.DefaultSingleSite,
+		ChunkSizeMB: 10,
+		Validator:   NewValidator(2048, DefaultAllowExt, "", false),
+	})
+	if err != nil {
+		t.Fatalf("Pack: %v", err)
+	}
+	if sum.ChunksPacked != 0 || sum.FilesPacked != 0 || sum.FilesSkipped != 1 {
+		t.Fatalf("expected unsafe pool_rel skipped, got %+v", sum)
+	}
+	if len(sum.Sites) != 1 || sum.Sites[0].SkipReasons["unsafe-pool-path"] != 1 {
+		t.Fatalf("expected skip reason unsafe-pool-path, got %+v", sum.Sites)
+	}
+}

@@ -86,3 +86,49 @@ func TestPathHelpersPreserveExactExtension(t *testing.T) {
 		}
 	}
 }
+
+func TestPathTraversalRejected(t *testing.T) {
+	unsafePaths := []string{
+		"..",
+		"../secret.jpg",
+		"../../etc/passwd",
+		"/../../etc/passwd",
+		"myorg/../../etc/passwd",
+		"myorg/sub/../escape.jpg",
+		`..\evil.jpg`,
+		`myorg\..\..\evil.jpg`,
+		"wp-content/uploads/../../etc/passwd",
+		"sites/2/../../etc/passwd",
+		"C:/Windows/win.ini",
+		`C:\Windows\win.ini`,
+		"myorg/null\x00byte.jpg",
+		".",
+		"/",
+		"",
+	}
+
+	for _, p := range unsafePaths {
+		if got := PoolRelFromAttachedFile(p); got != "" {
+			t.Errorf("PoolRelFromAttachedFile(%q) = %q, want empty", p, got)
+		}
+		if got := SafeRelPath(p); got != "" {
+			t.Errorf("SafeRelPath(%q) = %q, want empty", p, got)
+		}
+		if got, err := SafeJoin("/tmp/pool", p); err == nil {
+			t.Errorf("SafeJoin(/tmp/pool, %q) = %q, want error", p, got)
+		}
+	}
+
+	// Absolute paths must be rejected by SafeJoin even if SafeRelPath trims leading slashes.
+	if got, err := SafeJoin("/tmp/pool", "/etc/passwd"); err == nil {
+		t.Errorf("SafeJoin(/tmp/pool, /etc/passwd) = %q, want error", got)
+	}
+
+	// Legitimate filenames containing double dots (not a ".." segment) must remain allowed.
+	if got := PoolRelFromAttachedFile("myorg/foo..bar.jpg"); got != "myorg/foo..bar.jpg" {
+		t.Errorf("PoolRelFromAttachedFile(myorg/foo..bar.jpg) = %q", got)
+	}
+	if got, err := SafeJoin("/tmp/pool", "myorg/foo..bar.jpg"); err != nil || got != filepath.Join("/tmp/pool", "myorg", "foo..bar.jpg") {
+		t.Errorf("SafeJoin legitimate double-dot filename failed: got=%q err=%v", got, err)
+	}
+}

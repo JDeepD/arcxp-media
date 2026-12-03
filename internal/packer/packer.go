@@ -229,8 +229,14 @@ func packSite(ctx context.Context, st *store.Store, site config.Site, opts Optio
 			if c.PlacementID > afterID {
 				afterID = c.PlacementID
 			}
-			poolPath := filepath.Join(opts.PoolDir, filepath.FromSlash(c.PoolRel))
-			size, skipReason := opts.Validator.Validate(c.DestRel, poolPath)
+			poolPath, safeErr := config.SafeJoin(opts.PoolDir, c.PoolRel)
+			var size int64
+			var skipReason string
+			if safeErr != nil {
+				skipReason = "unsafe-pool-path"
+			} else {
+				size, skipReason = opts.Validator.Validate(c.DestRel, poolPath)
+			}
 			if skipReason != "" {
 				res.FilesSkipped++
 				res.SkipReasons[skipReason]++

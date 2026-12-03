@@ -18,6 +18,7 @@ import (
 
 	"golang.org/x/time/rate"
 
+	"github.com/jdeepd/arcxp-media/internal/config"
 	"github.com/jdeepd/arcxp-media/internal/store"
 )
 
@@ -343,7 +344,16 @@ func (d *Downloader) runResultWriter(resultsCh <-chan store.DownloadResult) erro
 }
 
 func (d *Downloader) processOne(ctx context.Context, job store.DownloadJob) store.DownloadResult {
-	destPath := filepath.Join(d.opts.PoolDir, filepath.FromSlash(job.PoolRel))
+	destPath, err := config.SafeJoin(d.opts.PoolDir, job.PoolRel)
+	if err != nil {
+		d.failed.Add(1)
+		return store.DownloadResult{
+			RemoteID:   job.RemoteID,
+			Status:     store.AssetFailed,
+			ErrMsg:     fmt.Sprintf("unsafe pool_rel %q: %v", job.PoolRel, err),
+			IncAttempt: true,
+		}
+	}
 
 	// Fast-path: if file already exists with size > 0 on disk and not --force, mark completed.
 	if !d.opts.Force {
