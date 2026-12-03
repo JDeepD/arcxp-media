@@ -26,6 +26,7 @@ func init() {
 		retryDelaySec     int
 		importDelaySec    int
 		retryFailed       bool
+		continueOnError   bool
 		deleteAfterImport bool
 		dryRun            bool
 	)
@@ -69,19 +70,21 @@ Tracks per-chunk status, attempts, error logs, and import timestamps in media.db
 				RetryDelay:        time.Duration(retryDelaySec) * time.Second,
 				ImportDelay:       time.Duration(importDelaySec) * time.Second,
 				RetryFailed:       retryFailed,
+				ContinueOnError:   continueOnError,
 				DeleteAfterImport: deleteAfterImport,
 				DryRun:            dryRun,
 				LogFn: func(format string, a ...any) {
 					fmt.Fprintf(cmd.ErrOrStderr(), "[import] "+format+"\n", a...)
 				},
 			})
+			if sum.ChunksTargeted > 0 || err == nil {
+				fmt.Printf("import summary (%s): targeted=%d imported=%d failed=%d deleted=%d file_errors=%d\n",
+					time.Since(started).Round(time.Millisecond),
+					sum.ChunksTargeted, sum.ChunksImported, sum.ChunksFailed, sum.ChunksDeleted, sum.FilesFailed)
+			}
 			if err != nil {
 				return err
 			}
-
-			fmt.Printf("import summary (%s): targeted=%d imported=%d failed=%d deleted=%d file_errors=%d\n",
-				time.Since(started).Round(time.Millisecond),
-				sum.ChunksTargeted, sum.ChunksImported, sum.ChunksFailed, sum.ChunksDeleted, sum.FilesFailed)
 			return nil
 		},
 	}
@@ -101,6 +104,7 @@ Tracks per-chunk status, attempts, error logs, and import timestamps in media.db
 	f.IntVar(&retryDelaySec, "retry-delay", cfg.ImportRetryDelay, "Delay in seconds before retrying a failed chunk (ARCXP_MEDIA_IMPORT_RETRY_DELAY_SEC)")
 	f.IntVar(&importDelaySec, "import-delay", cfg.ImportDelayBetween, "Cooldown seconds between successful chunks (ARCXP_MEDIA_IMPORT_DELAY_SEC)")
 	f.BoolVar(&retryFailed, "retry-failed", false, "Include chunks in failed/importing state")
+	f.BoolVar(&continueOnError, "continue-on-error", false, "Continue importing remaining chunks when a chunk fails")
 	f.BoolVar(&deleteAfterImport, "delete-after-import", false, "Delete local .zip archive after confirmed VIP import")
 	f.BoolVar(&dryRun, "dry-run", false, "Print vip commands without running or modifying DB")
 

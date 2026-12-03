@@ -45,6 +45,7 @@ type Options struct {
 	RetryDelay        time.Duration
 	ImportDelay       time.Duration
 	RetryFailed       bool
+	ContinueOnError   bool
 	DeleteAfterImport bool
 	DryRun            bool
 	Runner            Runner
@@ -109,6 +110,7 @@ func Run(ctx context.Context, st *store.Store, opts Options) (Summary, error) {
 		return sum, nil
 	}
 
+	var firstChunkErr error
 	for idx, ch := range chunks {
 		if err := ctx.Err(); err != nil {
 			return sum, err
@@ -122,7 +124,15 @@ func Run(ctx context.Context, st *store.Store, opts Options) (Summary, error) {
 				msg := fmt.Sprintf("chunk file missing on disk: %s", ch.FilePath)
 				_ = st.UpdateChunkStatus(ch.ChunkName, store.ChunkFailed, false, msg, "")
 				sum.ChunksFailed++
-				return sum, fmt.Errorf("%s", msg)
+				chunkErr := fmt.Errorf("%s", msg)
+				if !opts.ContinueOnError {
+					return sum, chunkErr
+				}
+				if firstChunkErr == nil {
+					firstChunkErr = chunkErr
+				}
+				opts.LogFn("continuing after missing chunk %s: %v", ch.ChunkName, chunkErr)
+				continue
 			}
 		}
 
@@ -135,6 +145,7 @@ func Run(ctx context.Context, st *store.Store, opts Options) (Summary, error) {
 		var lastErr error
 		var lastLogPath string
 		succeeded := false
+		attemptsUsed := 0
 		partialFailures := 0
 		var partialWarning string
 
@@ -142,6 +153,7 @@ func Run(ctx context.Context, st *store.Store, opts Options) (Summary, error) {
 			if err := ctx.Err(); err != nil {
 				return sum, err
 			}
+			attemptsUsed = attempt
 
 			ts := time.Now().UTC().Format("20060102-150405")
 			logPath := filepath.Join(opts.LogsDir, fmt.Sprintf("import_%s_a%d_%s.log", strings.TrimSuffix(ch.ChunkName, ".zip"), attempt, ts))
@@ -218,7 +230,15 @@ func Run(ctx context.Context, st *store.Store, opts Options) (Summary, error) {
 			}
 			_ = st.UpdateChunkStatus(ch.ChunkName, store.ChunkFailed, false, errMsg, lastLogPath)
 			sum.ChunksFailed++
-			return sum, fmt.Errorf("chunk %s failed after %d attempts: %v (see %s)", ch.ChunkName, opts.MaxRetries, lastErr, lastLogPath)
+			chunkErr := fmt.Errorf("chunk %s failed after %d attempt(s): %v (see %s)", ch.ChunkName, attemptsUsed, lastErr, lastLogPath)
+			if !opts.ContinueOnError {
+				return sum, chunkErr
+			}
+			if firstChunkErr == nil {
+				firstChunkErr = chunkErr
+			}
+			opts.LogFn("continuing after failed chunk %s", ch.ChunkName)
+			continue
 		}
 
 		if err := st.UpdateChunkStatus(ch.ChunkName, store.ChunkImported, false, partialWarning, lastLogPath); err != nil {
@@ -248,6 +268,9 @@ func Run(ctx context.Context, st *store.Store, opts Options) (Summary, error) {
 		}
 	}
 
+	if firstChunkErr != nil {
+		return sum, fmt.Errorf("%d chunk(s) failed import (first error: %w)", sum.ChunksFailed, firstChunkErr)
+	}
 	return sum, nil
 }
 

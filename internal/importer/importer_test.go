@@ -290,3 +290,64 @@ func TestImporterZeroErrorsTextAndEmptyJSONPassesCleanly(t *testing.T) {
 		t.Fatalf("unexpected summary: %+v", sum)
 	}
 }
+
+func TestImporterContinueOnErrorVsFailFast(t *testing.T) {
+	dir := t.TempDir()
+	logsDir := filepath.Join(dir, "logs")
+	zip2 := filepath.Join(dir, "chunk_0002.zip")
+	if err := os.WriteFile(zip2, []byte("zip2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_, _ = st.UpsertSeedBatch([]store.SeedItem{
+		{RemoteID: "A1", URL: "https://cdn/myorg/A1.jpg", PoolRel: "myorg/A1.jpg", BlogID: 1, SiteSlug: "main", DestRel: "myorg/A1.jpg"},
+		{RemoteID: "A2", URL: "https://cdn/myorg/A2.jpg", PoolRel: "myorg/A2.jpg", BlogID: 1, SiteSlug: "main", DestRel: "myorg/A2.jpg"},
+	})
+	_, _ = st.DB().Exec(`UPDATE assets SET status='completed', file_size=100`)
+	cands, _ := st.ListPackCandidates(1, 0, 10)
+	// Chunk 1 points to a missing zip; Chunk 2 is valid on disk.
+	_ = st.CommitChunk(store.ChunkRecord{
+		ChunkName: "chunk_0001.zip", BlogID: 1, SiteSlug: "main", ChunkSeq: 1,
+		FilePath: filepath.Join(dir, "missing_0001.zip"), FileCount: 1, TotalBytes: 100, ZipBytes: 200,
+	}, []int64{cands[0].PlacementID})
+	_ = st.CommitChunk(store.ChunkRecord{
+		ChunkName: "chunk_0002.zip", BlogID: 1, SiteSlug: "main", ChunkSeq: 2,
+		FilePath: zip2, FileCount: 1, TotalBytes: 100, ZipBytes: 200,
+	}, []int64{cands[1].PlacementID})
+
+	// 1. Fail-fast (default): stops on chunk 1, does not attempt chunk 2.
+	mr1 := &mockRunner{}
+	sum1, err := Run(context.Background(), st, Options{
+		VIPApp:  "my-app.production",
+		LogsDir: logsDir,
+		Runner:  mr1,
+	})
+	if err == nil {
+		t.Fatalf("expected error on missing chunk 1")
+	}
+	if sum1.ChunksTargeted != 2 || sum1.ChunksFailed != 1 || sum1.ChunksImported != 0 || mr1.calls != 0 {
+		t.Fatalf("fail-fast mismatch: sum=%+v calls=%d", sum1, mr1.calls)
+	}
+
+	// 2. ContinueOnError + RetryFailed: marks chunk 1 failed, still imports chunk 2, returns non-nil summary error.
+	mr2 := &mockRunner{}
+	sum2, err := Run(context.Background(), st, Options{
+		VIPApp:          "my-app.production",
+		LogsDir:         logsDir,
+		RetryFailed:     true,
+		ContinueOnError: true,
+		Runner:          mr2,
+	})
+	if err == nil || !strings.Contains(err.Error(), "1 chunk(s) failed") {
+		t.Fatalf("expected aggregated chunk failure error, got: %v", err)
+	}
+	if sum2.ChunksTargeted != 2 || sum2.ChunksFailed != 1 || sum2.ChunksImported != 1 || mr2.calls != 1 {
+		t.Fatalf("continue-on-error mismatch: sum=%+v calls=%d", sum2, mr2.calls)
+	}
+}
