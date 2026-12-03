@@ -540,7 +540,7 @@ func (d *Downloader) downloadFile(ctx context.Context, rawURL, destPath string, 
 		_ = os.Remove(partPath)
 		return 0, resp.StatusCode, "", "", fmt.Errorf("close temp file: %w", closeErr)
 	}
-	if resp.ContentLength > 0 && n != resp.ContentLength {
+	if resp.ContentLength >= 0 && n != resp.ContentLength {
 		_ = os.Remove(partPath)
 		return 0, resp.StatusCode, "", "", fmt.Errorf("truncated download: got %d bytes, expected %d", n, resp.ContentLength)
 	}

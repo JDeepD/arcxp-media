@@ -642,3 +642,91 @@ func TestDownloaderRateLimitDoesNotConsumeAttempts(t *testing.T) {
 		t.Fatalf("expected RL1 to recover on 5th round, got %+v", stats)
 	}
 }
+
+func TestDownloaderRejectsTruncatedContentLengthAndChunkedStreams(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/myorg/TRUNC_CL.jpg":
+			// Advertise 100 bytes via Content-Length, send only 10 bytes, then abruptly close TCP.
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Errorf("server does not support hijacking")
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			_, _ = rw.WriteString("HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 100\r\n\r\n0123456789")
+			_ = rw.Flush()
+			_ = conn.Close()
+		case "/myorg/TRUNC_CHUNKED.jpg":
+			// Advertise chunked encoding, write a chunk, then abruptly close without 0\r\n\r\n terminator.
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Errorf("server does not support hijacking")
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			_, _ = rw.WriteString("HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n0123456789abcdef\r\n")
+			_ = rw.Flush()
+			_ = conn.Close()
+		case "/myorg/VALID_CHUNKED.jpg":
+			// Properly terminated chunked stream (no Content-Length) must succeed.
+			w.Header().Set("Content-Type", "image/jpeg")
+			flusher, _ := w.(http.Flusher)
+			_, _ = w.Write([]byte("chunk-one-"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			_, _ = w.Write([]byte("chunk-two"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	poolDir := filepath.Join(dir, "pool")
+	st, err := store.Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_, _ = st.UpsertSeedBatch([]store.SeedItem{
+		{RemoteID: "TRUNC_CL", URL: srv.URL + "/myorg/TRUNC_CL.jpg", PoolRel: "myorg/TRUNC_CL.jpg", BlogID: 1, SiteSlug: "main", DestRel: "myorg/TRUNC_CL.jpg"},
+		{RemoteID: "TRUNC_CHUNKED", URL: srv.URL + "/myorg/TRUNC_CHUNKED.jpg", PoolRel: "myorg/TRUNC_CHUNKED.jpg", BlogID: 1, SiteSlug: "main", DestRel: "myorg/TRUNC_CHUNKED.jpg"},
+		{RemoteID: "VALID_CHUNKED", URL: srv.URL + "/myorg/VALID_CHUNKED.jpg", PoolRel: "myorg/VALID_CHUNKED.jpg", BlogID: 1, SiteSlug: "main", DestRel: "myorg/VALID_CHUNKED.jpg"},
+	})
+
+	dl := New(st, Options{
+		PoolDir:     poolDir,
+		Concurrency: 3,
+		Timeout:     5 * time.Second,
+	})
+	stats, err := dl.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if stats.Completed != 1 || stats.Failed != 2 {
+		t.Fatalf("expected 1 completed (VALID_CHUNKED) and 2 failed (truncated), got %+v", stats)
+	}
+
+	// Ensure truncated files were never promoted to pool/ and no .part files remain.
+	for _, name := range []string{"TRUNC_CL.jpg", "TRUNC_CHUNKED.jpg"} {
+		if _, err := os.Stat(filepath.Join(poolDir, "myorg", name)); !os.IsNotExist(err) {
+			t.Errorf("truncated file %s should not exist in pool", name)
+		}
+	}
+	if parts, _ := filepath.Glob(filepath.Join(poolDir, "myorg", "*.part")); len(parts) > 0 {
+		t.Errorf("leftover .part files after truncation: %v", parts)
+	}
+	data, err := os.ReadFile(filepath.Join(poolDir, "myorg", "VALID_CHUNKED.jpg"))
+	if err != nil || string(data) != "chunk-one-chunk-two" {
+		t.Fatalf("VALID_CHUNKED.jpg content mismatch: %q err=%v", string(data), err)
+	}
+}
