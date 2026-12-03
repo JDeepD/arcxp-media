@@ -22,5 +22,18 @@ jobs:
       - name: Test
         run: go test -race -count=1 ./...
 
-      - name: Build check
-        run: CGO_ENABLED=0 go build ./...
+      - name: Cross-compile release targets
+        run: |
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            echo "Building ${os}/${arch}..."
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -o /dev/null .
+          done
+
+      - name: Lint install.sh
+        run: |
+          sh -n install.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck install.sh
+          fi

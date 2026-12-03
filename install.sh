@@ -158,7 +158,7 @@ parse_tag() {
 	elif command -v python3 >/dev/null 2>&1; then
 		python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("tag_name",""))' "$RELEASE_JSON"
 	else
-		awk -F'"' '/"tag_name"[[:space:]]*:/ { print $4; exit }' "$RELEASE_JSON"
+		tr '{},' '\n' < "$RELEASE_JSON" | awk -F'"' '$2 == "tag_name" { print $4; exit }'
 	fi
 }
 
@@ -177,10 +177,10 @@ for a in data.get("assets", []):
         break
 ' "$RELEASE_JSON" "$asset_name"
 	else
-		awk -F'"' -v target="$asset_name" '
-			/"url"[[:space:]]*:[[:space:]]*"https:\/\/api\.github\.com\/repos\/.*\/releases\/assets\// { url = $4 }
-			/"name"[[:space:]]*:/ { if ($4 == target && url != "") { print url; exit } }
-		' "$RELEASE_JSON"
+		tr '{},' '\n' < "$RELEASE_JSON" | awk -F'"' -v target="$asset_name" '
+			$2 == "url" && $4 ~ /^https:\/\/api\.github\.com\/repos\/.*\/releases\/assets\// { url = $4 }
+			$2 == "name" { if ($4 == target && url != "") { print url; exit } }
+		'
 	fi
 }
 
