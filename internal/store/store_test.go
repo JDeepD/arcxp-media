@@ -1,8 +1,10 @@
 package store
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -116,5 +118,106 @@ func TestStoreLifecycleAndIdempotency(t *testing.T) {
 	}
 	if sum.UniqueAssetsCompleted != 1 || len(sum.Sites) != 2 {
 		t.Fatalf("unexpected status summary: %+v", sum)
+	}
+}
+
+func TestClaimDownloadBatchQueryPlansUseCompositeIndex(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	var items []SeedItem
+	for i := 0; i < 20; i++ {
+		id := fmt.Sprintf("P%03d", i)
+		items = append(items, SeedItem{
+			RemoteID: id, URL: "https://cdn/" + id + ".jpg",
+			PoolRel: "myorg/" + id + ".jpg", BlogID: 1, SiteSlug: "main", DestRel: "myorg/" + id + ".jpg",
+		})
+	}
+	if _, err := st.UpsertSeedBatch(items); err != nil {
+		t.Fatal(err)
+	}
+
+	cursor := ClaimCursor{CreatedAt: "2026-01-01T00:00:00Z", RemoteID: "P005"}
+	cases := []struct {
+		name        string
+		blogIDs     []int
+		sourceType  string
+		retryFailed bool
+		force       bool
+		cursor      ClaimCursor
+		wantIndex   string
+	}{
+		{"pending_no_cursor", nil, "", false, false, ClaimCursor{}, "idx_assets_status_order"},
+		{"pending_with_cursor", nil, "", false, false, cursor, "idx_assets_status_order"},
+		{"pending_blog_filter", []int{1, 2}, "", false, false, cursor, "idx_assets_status_order"},
+		{"source_type_pending_cursor", nil, "photo", false, false, cursor, "idx_assets_type_status_order"},
+		{"force_with_cursor", nil, "", false, true, cursor, "idx_assets_order"},
+		{"retry_failed_with_cursor", nil, "", true, false, cursor, "idx_assets_status_order"},
+	}
+
+	for _, tc := range cases {
+		q, args := buildClaimQuery(tc.blogIDs, tc.sourceType, 5, tc.retryFailed, tc.force, tc.cursor, 200)
+		rows, err := st.DB().Query("EXPLAIN QUERY PLAN "+q, args...)
+		if err != nil {
+			t.Fatalf("%s: query plan failed: %v", tc.name, err)
+		}
+		var details []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			details = append(details, detail)
+		}
+		rows.Close()
+		joined := strings.Join(details, " | ")
+		t.Logf("%s plan: %s", tc.name, joined)
+
+		if !strings.Contains(joined, tc.wantIndex) {
+			t.Errorf("%s: expected index %q in plan: %s", tc.name, tc.wantIndex, joined)
+		}
+		if strings.Contains(strings.ToUpper(joined), "TEMP B-TREE") {
+			t.Errorf("%s uses TEMP B-TREE sort: %s", tc.name, joined)
+		}
+	}
+
+	// Verify actual retryFailed ordering across mixed pending + failed rows with cursor pagination.
+	if err := st.ApplyDownloadResults([]DownloadResult{
+		{RemoteID: "P001", Status: AssetFailed, ErrMsg: "500", IncAttempt: true},
+		{RemoteID: "P003", Status: AssetFailed, ErrMsg: "500", IncAttempt: true},
+		{RemoteID: "P004", Status: AssetCompleted, FileSize: 100, IncAttempt: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	var cur ClaimCursor
+	for {
+		batch, err := st.ClaimDownloadBatch(nil, "", 5, true, false, cur, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(batch) == 0 {
+			break
+		}
+		for _, j := range batch {
+			got = append(got, j.RemoteID)
+		}
+		last := batch[len(batch)-1]
+		cur = ClaimCursor{CreatedAt: last.CreatedAt, RemoteID: last.RemoteID}
+	}
+	// 20 seeded - 1 completed (P004) = 19 claimed in strict ascending order.
+	if len(got) != 19 {
+		t.Fatalf("expected 19 claimed rows (pending+failed), got %d: %v", len(got), got)
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i] <= got[i-1] {
+			t.Fatalf("out-of-order claim at %d: %v", i, got)
+		}
 	}
 }

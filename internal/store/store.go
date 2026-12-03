@@ -121,10 +121,12 @@ CREATE TABLE IF NOT EXISTS assets (
     updated_at    TEXT    NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_assets_status      ON assets(status);
-CREATE INDEX IF NOT EXISTS idx_assets_type_status ON assets(source_type, status);
-CREATE INDEX IF NOT EXISTS idx_assets_modified    ON assets(rmt_modified);
-CREATE INDEX IF NOT EXISTS idx_assets_pool_rel    ON assets(pool_rel);
+CREATE INDEX IF NOT EXISTS idx_assets_status            ON assets(status);
+CREATE INDEX IF NOT EXISTS idx_assets_status_order      ON assets(status, created_at, remote_id);
+CREATE INDEX IF NOT EXISTS idx_assets_type_status_order ON assets(source_type, status, created_at, remote_id);
+CREATE INDEX IF NOT EXISTS idx_assets_order             ON assets(created_at, remote_id);
+CREATE INDEX IF NOT EXISTS idx_assets_modified          ON assets(rmt_modified);
+CREATE INDEX IF NOT EXISTS idx_assets_pool_rel          ON assets(pool_rel);
 
 CREATE TABLE IF NOT EXISTS placements (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,

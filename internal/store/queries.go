@@ -178,45 +178,7 @@ func (s *Store) ClaimDownloadBatch(blogIDs []int, sourceType string, maxAttempts
 		limit = 200
 	}
 
-	var where []string
-	var args []any
-
-	switch {
-	case force:
-		where = append(where, `a.status IN ('pending', 'failed', 'completed')`)
-	case retryFailed:
-		where = append(where, `(a.status = 'pending' OR (a.status = 'failed' AND a.attempts < ?))`)
-		args = append(args, maxAttempts)
-	default:
-		where = append(where, `a.status = 'pending'`)
-	}
-
-	if sourceType != "" {
-		where = append(where, `a.source_type = ?`)
-		args = append(args, sourceType)
-	}
-
-	if cursor.CreatedAt != "" || cursor.RemoteID != "" {
-		where = append(where, `(a.created_at > ? OR (a.created_at = ? AND a.remote_id > ?))`)
-		args = append(args, cursor.CreatedAt, cursor.CreatedAt, cursor.RemoteID)
-	}
-
-	if len(blogIDs) > 0 {
-		where = append(where, fmt.Sprintf(
-			`EXISTS (SELECT 1 FROM placements p WHERE p.remote_id = a.remote_id AND p.blog_id IN (%s))`,
-			placeholders(len(blogIDs)),
-		))
-		args = append(args, intArgs(blogIDs)...)
-	}
-
-	q := fmt.Sprintf(`
-SELECT a.remote_id, a.source_type, a.url, a.pool_rel, a.attempts, a.created_at, a.status
-FROM assets a
-WHERE %s
-ORDER BY a.created_at ASC, a.remote_id ASC
-LIMIT ?
-`, strings.Join(where, " AND "))
-	args = append(args, limit)
+	q, args := buildClaimQuery(blogIDs, sourceType, maxAttempts, retryFailed, force, cursor, limit)
 
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -265,6 +227,89 @@ LIMIT ?
 		return nil, fmt.Errorf("commit claim tx: %w", err)
 	}
 	return jobs, nil
+}
+
+// buildClaimQuery builds an index-backed SQLite query ordered by (created_at, remote_id):
+//   - Normal pending: single index range scan on idx_assets_(type_)status_order (no temp B-tree).
+//   - Force: scans idx_assets_order in order (+a.status prevents multi-range IN sort).
+//   - RetryFailed: bounded UNION ALL of two index range scans (pending + failed<maxAttempts),
+//     each capped at LIMIT so the outer merge sorts at most 2*LIMIT rows instead of the whole table.
+func buildClaimQuery(blogIDs []int, sourceType string, maxAttempts int, retryFailed, force bool, cursor ClaimCursor, limit int) (string, []any) {
+	commonFilters := func() ([]string, []any) {
+		var w []string
+		var a []any
+		if sourceType != "" {
+			w = append(w, `a.source_type = ?`)
+			a = append(a, sourceType)
+		}
+		if cursor.CreatedAt != "" || cursor.RemoteID != "" {
+			w = append(w, `(a.created_at, a.remote_id) > (?, ?)`)
+			a = append(a, cursor.CreatedAt, cursor.RemoteID)
+		}
+		if len(blogIDs) > 0 {
+			w = append(w, fmt.Sprintf(
+				`EXISTS (SELECT 1 FROM placements p WHERE p.remote_id = a.remote_id AND p.blog_id IN (%s))`,
+				placeholders(len(blogIDs)),
+			))
+			a = append(a, intArgs(blogIDs)...)
+		}
+		return w, a
+	}
+
+	switch {
+	case force:
+		// Use +a.status so SQLite walks idx_assets_order (created_at, remote_id) directly
+		// without a TEMP B-TREE sort across all 3 statuses.
+		where, args := commonFilters()
+		where = append([]string{`+a.status IN ('pending', 'failed', 'completed')`}, where...)
+		q := fmt.Sprintf(`
+SELECT a.remote_id, a.source_type, a.url, a.pool_rel, a.attempts, a.created_at, a.status
+FROM assets a
+WHERE %s
+ORDER BY a.created_at ASC, a.remote_id ASC
+LIMIT ?
+`, strings.Join(where, " AND "))
+		args = append(args, limit)
+		return q, args
+
+	case retryFailed:
+		// Streaming MERGE (UNION ALL) of two index range scans on idx_assets_(type_)status_order:
+		// SQLite merges both sorted index streams directly and stops at LIMIT with zero TEMP B-TREE.
+		w1, a1 := commonFilters()
+		w1 = append([]string{`a.status = 'pending'`}, w1...)
+
+		w2, a2 := commonFilters()
+		w2 = append([]string{`a.status = 'failed'`, `a.attempts < ?`}, w2...)
+		a2 = append([]any{maxAttempts}, a2...)
+
+		q := fmt.Sprintf(`
+SELECT a.remote_id, a.source_type, a.url, a.pool_rel, a.attempts, a.created_at, a.status
+FROM assets a
+WHERE %s
+UNION ALL
+SELECT a.remote_id, a.source_type, a.url, a.pool_rel, a.attempts, a.created_at, a.status
+FROM assets a
+WHERE %s
+ORDER BY 6 ASC, 1 ASC
+LIMIT ?
+`, strings.Join(w1, " AND "), strings.Join(w2, " AND "))
+		args := append(a1, a2...)
+		args = append(args, limit)
+		return q, args
+
+	default:
+		where, args := commonFilters()
+		where = append([]string{`a.status = 'pending'`}, where...)
+		q := fmt.Sprintf(`
+SELECT a.remote_id, a.source_type, a.url, a.pool_rel, a.attempts, a.created_at, a.status
+FROM assets a
+WHERE %s
+ORDER BY a.created_at ASC, a.remote_id ASC
+LIMIT ?
+`, strings.Join(where, " AND "))
+		args = append(args, limit)
+		return q, args
+	}
 }
 
 // DownloadResult records the outcome of downloading one asset.
