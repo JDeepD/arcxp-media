@@ -428,3 +428,26 @@ func TestStreamBackfillSinceNormalizesTimezone(t *testing.T) {
 		t.Fatalf("expected error on invalid --since")
 	}
 }
+
+func TestMetaTableTracksSchemaVersion(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ver, err := st.GetMeta("schema_version")
+	if err != nil || ver != SchemaVersion {
+		t.Fatalf("expected schema_version=%q, got %q (err=%v)", SchemaVersion, ver, err)
+	}
+	if missing, err := st.GetMeta("nonexistent"); err != nil || missing != "" {
+		t.Fatalf("expected empty value for missing key, got %q (err=%v)", missing, err)
+	}
+	if err := st.SetMeta("last_note", "hello"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.GetMeta("last_note"); err != nil || got != "hello" {
+		t.Fatalf("expected last_note=hello, got %q (err=%v)", got, err)
+	}
+}

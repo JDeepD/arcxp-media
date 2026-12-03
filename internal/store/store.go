@@ -12,13 +12,15 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// SchemaVersion identifies the SQLite schema revision persisted in the meta table.
+const SchemaVersion = "2"
+
 // Asset download lifecycle statuses.
 const (
 	AssetPending    = "pending"
 	AssetInProgress = "in_progress"
 	AssetCompleted  = "completed"
 	AssetFailed     = "failed"
-	AssetSkipped    = "skipped"
 )
 
 // Chunk lifecycle statuses.
@@ -245,6 +247,33 @@ CREATE TABLE IF NOT EXISTS meta (
 
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("apply sqlite schema: %w", err)
+	}
+	if err := s.SetMeta("schema_version", SchemaVersion); err != nil {
+		return fmt.Errorf("record schema version: %w", err)
+	}
+	return nil
+}
+
+// GetMeta returns the stored value for key in the meta table (or "" if absent).
+func (s *Store) GetMeta(key string) (string, error) {
+	var val string
+	err := s.db.QueryRow(`SELECT value FROM meta WHERE key = ?`, key).Scan(&val)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read meta %q: %w", key, err)
+	}
+	return val, nil
+}
+
+// SetMeta upserts a key/value pair in the meta table.
+func (s *Store) SetMeta(key, value string) error {
+	if _, err := s.db.Exec(`
+INSERT INTO meta (key, value) VALUES (?, ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value
+`, key, value); err != nil {
+		return fmt.Errorf("write meta %q: %w", key, err)
 	}
 	return nil
 }
