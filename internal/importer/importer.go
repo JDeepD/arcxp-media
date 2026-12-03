@@ -19,13 +19,32 @@ type Runner interface {
 }
 
 // ExecRunner invokes the real `vip` CLI binary.
-type ExecRunner struct{}
+type ExecRunner struct {
+	// GracePeriod is how long to wait after sending SIGINT before escalating to SIGKILL
+	// on context cancellation (defaults to 15s).
+	GracePeriod time.Duration
+}
 
 // Run executes bin with args and streams combined stdout/stderr into logWriter.
-func (ExecRunner) Run(ctx context.Context, bin string, args []string, logWriter io.Writer) error {
+// On context cancellation it sends SIGINT first and waits up to GracePeriod before SIGKILL.
+func (r ExecRunner) Run(ctx context.Context, bin string, args []string, logWriter io.Writer) error {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Stdout = logWriter
 	cmd.Stderr = logWriter
+	grace := r.GracePeriod
+	if grace <= 0 {
+		grace = 15 * time.Second
+	}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		if err := cmd.Process.Signal(os.Interrupt); err != nil {
+			return cmd.Process.Kill()
+		}
+		return nil
+	}
+	cmd.WaitDelay = grace
 	return cmd.Run()
 }
 

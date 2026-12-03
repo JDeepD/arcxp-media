@@ -1,6 +1,7 @@
 package importer
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -349,5 +351,89 @@ func TestImporterContinueOnErrorVsFailFast(t *testing.T) {
 	}
 	if sum2.ChunksTargeted != 2 || sum2.ChunksFailed != 1 || sum2.ChunksImported != 1 || mr2.calls != 1 {
 		t.Fatalf("continue-on-error mismatch: sum=%+v calls=%d", sum2, mr2.calls)
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestExecRunnerSendsSIGINTBeforeSIGKILL(t *testing.T) {
+	// 1. Subprocess trapping SIGINT should receive SIGINT cleanly (not immediate SIGKILL).
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var out syncBuffer
+	done := make(chan error, 1)
+	go func() {
+		r := ExecRunner{GracePeriod: 2 * time.Second}
+		done <- r.Run(ctx, "sh", []string{"-c", `trap 'echo GRACEFUL_SIGINT; exit 130' INT; echo READY; while true; do sleep 0.05; done`}, &out)
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for !strings.Contains(out.String(), "READY") {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for child READY, output=%q", out.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatalf("expected non-zero exit after SIGINT")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("ExecRunner did not exit after SIGINT")
+	}
+	if !strings.Contains(out.String(), "GRACEFUL_SIGINT") {
+		t.Fatalf("expected child to trap SIGINT cleanly, got output=%q", out.String())
+	}
+
+	// 2. Subprocess ignoring SIGINT must still be killed after WaitDelay.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+
+	var out2 syncBuffer
+	done2 := make(chan error, 1)
+	go func() {
+		r := ExecRunner{GracePeriod: 250 * time.Millisecond}
+		done2 <- r.Run(ctx2, "sh", []string{"-c", `trap '' INT; echo READY2; while true; do sleep 0.05; done`}, &out2)
+	}()
+
+	deadline2 := time.Now().Add(3 * time.Second)
+	for !strings.Contains(out2.String(), "READY2") {
+		if time.Now().After(deadline2) {
+			t.Fatalf("timed out waiting for child READY2, output=%q", out2.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	start := time.Now()
+	cancel2()
+
+	select {
+	case err := <-done2:
+		if err == nil {
+			t.Fatalf("expected error after SIGKILL escalation")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("ExecRunner hung when child ignored SIGINT")
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("WaitDelay took too long: %s", time.Since(start))
 	}
 }
