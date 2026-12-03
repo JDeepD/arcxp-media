@@ -159,11 +159,21 @@ type DownloadJob struct {
 	URL        string
 	PoolRel    string
 	Attempts   int
+	CreatedAt  string
+	PrevStatus string
+}
+
+// ClaimCursor identifies the last claimed asset in (created_at, remote_id) order
+// so a single download run walks forward without re-claiming already-processed rows.
+type ClaimCursor struct {
+	CreatedAt string
+	RemoteID  string
 }
 
 // ClaimDownloadBatch selects up to `limit` assets to download and marks them `in_progress`.
 // When blogIDs is non-empty, only assets referenced by placements in those blogs are claimed.
-func (s *Store) ClaimDownloadBatch(blogIDs []int, sourceType string, maxAttempts int, retryFailed, force bool, limit int) ([]DownloadJob, error) {
+// When cursor is non-empty, only assets strictly after (cursor.CreatedAt, cursor.RemoteID) are claimed.
+func (s *Store) ClaimDownloadBatch(blogIDs []int, sourceType string, maxAttempts int, retryFailed, force bool, cursor ClaimCursor, limit int) ([]DownloadJob, error) {
 	if limit <= 0 {
 		limit = 200
 	}
@@ -186,6 +196,11 @@ func (s *Store) ClaimDownloadBatch(blogIDs []int, sourceType string, maxAttempts
 		args = append(args, sourceType)
 	}
 
+	if cursor.CreatedAt != "" || cursor.RemoteID != "" {
+		where = append(where, `(a.created_at > ? OR (a.created_at = ? AND a.remote_id > ?))`)
+		args = append(args, cursor.CreatedAt, cursor.CreatedAt, cursor.RemoteID)
+	}
+
 	if len(blogIDs) > 0 {
 		where = append(where, fmt.Sprintf(
 			`EXISTS (SELECT 1 FROM placements p WHERE p.remote_id = a.remote_id AND p.blog_id IN (%s))`,
@@ -195,7 +210,7 @@ func (s *Store) ClaimDownloadBatch(blogIDs []int, sourceType string, maxAttempts
 	}
 
 	q := fmt.Sprintf(`
-SELECT a.remote_id, a.source_type, a.url, a.pool_rel, a.attempts
+SELECT a.remote_id, a.source_type, a.url, a.pool_rel, a.attempts, a.created_at, a.status
 FROM assets a
 WHERE %s
 ORDER BY a.created_at ASC, a.remote_id ASC
@@ -217,7 +232,7 @@ LIMIT ?
 	var jobs []DownloadJob
 	for rows.Next() {
 		var j DownloadJob
-		if err := rows.Scan(&j.RemoteID, &j.SourceType, &j.URL, &j.PoolRel, &j.Attempts); err != nil {
+		if err := rows.Scan(&j.RemoteID, &j.SourceType, &j.URL, &j.PoolRel, &j.Attempts, &j.CreatedAt, &j.PrevStatus); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -254,14 +269,15 @@ LIMIT ?
 
 // DownloadResult records the outcome of downloading one asset.
 type DownloadResult struct {
-	RemoteID   string
-	Status     string // completed | failed | pending (re-queued on shutdown)
-	HTTPStatus int
-	FileSize   int64
-	MimeType   string
-	ETag       string
-	ErrMsg     string
-	IncAttempt bool
+	RemoteID      string
+	Status        string // completed | failed | pending (re-queued on shutdown)
+	HTTPStatus    int
+	FileSize      int64
+	MimeType      string
+	ETag          string
+	ErrMsg        string
+	IncAttempt    bool
+	RestoreStatus bool // only restore status + updated_at without touching file_size/error/attempts
 }
 
 // ApplyDownloadResults persists a batch of completed/failed downloads in one transaction.
@@ -281,7 +297,7 @@ UPDATE assets
 SET status = 'completed',
     attempts = attempts + ?,
     http_status = COALESCE(NULLIF(?, 0), http_status),
-    file_size = ?,
+    file_size = CASE WHEN ? > 0 THEN ? ELSE file_size END,
     mime_type = COALESCE(NULLIF(?, ''), mime_type),
     etag = COALESCE(NULLIF(?, ''), etag),
     error = NULL,
@@ -308,15 +324,36 @@ WHERE remote_id = ?
 	}
 	defer stmtFailed.Close()
 
+	stmtRestore, err := tx.Prepare(`
+UPDATE assets
+SET status = ?,
+    updated_at = ?
+WHERE remote_id = ?
+`)
+	if err != nil {
+		return err
+	}
+	defer stmtRestore.Close()
+
 	now := nowUTC()
 	for _, r := range results {
+		if r.RestoreStatus {
+			st := r.Status
+			if st == "" {
+				st = AssetPending
+			}
+			if _, err := stmtRestore.Exec(st, now, r.RemoteID); err != nil {
+				return fmt.Errorf("restore %s %s: %w", st, r.RemoteID, err)
+			}
+			continue
+		}
 		inc := 0
 		if r.IncAttempt {
 			inc = 1
 		}
 		if r.Status == AssetCompleted {
 			if _, err := stmtCompleted.Exec(
-				inc, r.HTTPStatus, r.FileSize, r.MimeType, r.ETag, now, now, r.RemoteID,
+				inc, r.HTTPStatus, r.FileSize, r.FileSize, r.MimeType, r.ETag, now, now, r.RemoteID,
 			); err != nil {
 				return fmt.Errorf("update completed %s: %w", r.RemoteID, err)
 			}

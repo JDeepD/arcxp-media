@@ -2,10 +2,12 @@ package downloader
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -115,5 +117,193 @@ func TestDownloaderPoolRetryAndSkipExisting(t *testing.T) {
 	}
 	if stats3.Existing != 1 || hitsOK.Load() != 1 {
 		t.Fatalf("expected os.Stat fast-path without extra HTTP hit: stats=%+v hits=%d", stats3, hitsOK.Load())
+	}
+}
+
+func TestDownloaderForceMultiBatchNoReclaimNoCorruption(t *testing.T) {
+	const totalAssets = 24
+	var mu sync.Mutex
+	hits := make(map[string]int)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := filepath.Base(r.URL.Path)
+		mu.Lock()
+		hits[id]++
+		mu.Unlock()
+
+		// Every 5th asset fails with 404 during force run.
+		if id == "A04.jpg" || id == "A09.jpg" || id == "A14.jpg" || id == "A19.jpg" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = fmt.Fprintf(w, "refreshed-bytes-for-%s", id)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	poolDir := filepath.Join(dir, "pool")
+	st, err := store.Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	var items []store.SeedItem
+	for i := 0; i < totalAssets; i++ {
+		id := fmt.Sprintf("A%02d", i)
+		items = append(items, store.SeedItem{
+			RemoteID: id,
+			URL:      srv.URL + "/myorg/" + id + ".jpg",
+			PoolRel:  "myorg/" + id + ".jpg",
+			BlogID:   1,
+			SiteSlug: "main",
+			DestRel:  "myorg/" + id + ".jpg",
+		})
+	}
+	if _, err := st.UpsertSeedBatch(items); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-mark the first half as already completed with non-zero file_size.
+	var preCompleted []store.DownloadResult
+	for i := 0; i < totalAssets/2; i++ {
+		preCompleted = append(preCompleted, store.DownloadResult{
+			RemoteID:   fmt.Sprintf("A%02d", i),
+			Status:     store.AssetCompleted,
+			HTTPStatus: 200,
+			FileSize:   999,
+			IncAttempt: true,
+		})
+	}
+	if err := st.ApplyDownloadResults(preCompleted); err != nil {
+		t.Fatal(err)
+	}
+
+	// Small ClaimBatchSize and FlushBatchSize force early completions to flush while later batches are claimed.
+	dl := New(st, Options{
+		PoolDir:        poolDir,
+		Concurrency:    4,
+		Force:          true,
+		ClaimBatchSize: 4,
+		FlushBatchSize: 2,
+		Timeout:        5 * time.Second,
+		HTTPClient:     srv.Client(),
+	})
+	stats, err := dl.Run(context.Background())
+	if err != nil {
+		t.Fatalf("force run failed: %v", err)
+	}
+
+	const expectedFailed = 4
+	const expectedCompleted = totalAssets - expectedFailed
+	if stats.Completed != expectedCompleted || stats.Failed != expectedFailed {
+		t.Fatalf("expected completed=%d failed=%d, got %+v", expectedCompleted, expectedFailed, stats)
+	}
+
+	// Every asset must be fetched exactly once (no re-claiming, no early exit).
+	mu.Lock()
+	defer mu.Unlock()
+	for i := 0; i < totalAssets; i++ {
+		id := fmt.Sprintf("A%02d", i)
+		fname := id + ".jpg"
+		if hits[fname] != 1 {
+			t.Errorf("asset %s hit %d times, want 1", id, hits[fname])
+		}
+
+		var status string
+		var fileSize int64
+		if err := st.DB().QueryRow(`SELECT status, COALESCE(file_size, 0) FROM assets WHERE remote_id = ?`, id).Scan(&status, &fileSize); err != nil {
+			t.Fatalf("query asset %s: %v", id, err)
+		}
+		if id == "A04" || id == "A09" || id == "A14" || id == "A19" {
+			if status != store.AssetFailed {
+				t.Errorf("failing asset %s has status %q, want %q", id, status, store.AssetFailed)
+			}
+		} else {
+			wantSize := int64(len(fmt.Sprintf("refreshed-bytes-for-%s", fname)))
+			if status != store.AssetCompleted || fileSize != wantSize {
+				t.Errorf("asset %s: status=%q file_size=%d, want completed/%d", id, status, fileSize, wantSize)
+			}
+		}
+	}
+}
+
+func TestDownloaderForceLimitAndCancelPreserveState(t *testing.T) {
+	startedCh := make(chan struct{}, 10)
+	releaseCh := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startedCh <- struct{}{}
+		<-releaseCh
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write([]byte("new-bytes-123456"))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	poolDir := filepath.Join(dir, "pool")
+	st, err := store.Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	var items []store.SeedItem
+	var pre []store.DownloadResult
+	for i := 0; i < 6; i++ {
+		id := fmt.Sprintf("B%02d", i)
+		items = append(items, store.SeedItem{
+			RemoteID: id, URL: srv.URL + "/myorg/" + id + ".jpg",
+			PoolRel: "myorg/" + id + ".jpg", BlogID: 1, SiteSlug: "main", DestRel: "myorg/" + id + ".jpg",
+		})
+		pre = append(pre, store.DownloadResult{
+			RemoteID: id, Status: store.AssetCompleted, HTTPStatus: 200, FileSize: 777, IncAttempt: true,
+		})
+	}
+	if _, err := st.UpsertSeedBatch(items); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ApplyDownloadResults(pre); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cancel right after first request starts; claimed-but-undownloaded completed rows must keep status=completed & file_size=777.
+	ctx, cancel := context.WithCancel(context.Background())
+	dl := New(st, Options{
+		PoolDir:        poolDir,
+		Concurrency:    1,
+		Force:          true,
+		Limit:          3,
+		ClaimBatchSize: 3,
+		FlushBatchSize: 1,
+		Timeout:        5 * time.Second,
+		HTTPClient:     srv.Client(),
+	})
+
+	doneCh := make(chan error, 1)
+	go func() {
+		_, err := dl.Run(ctx)
+		doneCh <- err
+	}()
+
+	<-startedCh
+	cancel()
+	close(releaseCh)
+
+	if err := <-doneCh; err == nil {
+		t.Fatalf("expected context canceled error")
+	}
+
+	for i := 0; i < 6; i++ {
+		id := fmt.Sprintf("B%02d", i)
+		var status string
+		var fileSize int64
+		if err := st.DB().QueryRow(`SELECT status, COALESCE(file_size, 0) FROM assets WHERE remote_id = ?`, id).Scan(&status, &fileSize); err != nil {
+			t.Fatal(err)
+		}
+		if status != store.AssetCompleted || fileSize != 777 {
+			t.Errorf("asset %s after canceled force run: status=%q file_size=%d, want completed/777", id, status, fileSize)
+		}
 	}
 }

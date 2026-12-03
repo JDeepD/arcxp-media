@@ -37,7 +37,7 @@ func TestStoreLifecycleAndIdempotency(t *testing.T) {
 	}
 
 	// Claim for blog 2 only -> should claim the single shared asset.
-	jobs, err := st.ClaimDownloadBatch([]int{2}, "", 5, false, false, 10)
+	jobs, err := st.ClaimDownloadBatch([]int{2}, "", 5, false, false, ClaimCursor{}, 10)
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("ClaimDownloadBatch: got %d jobs, err=%v", len(jobs), err)
 	}
@@ -49,7 +49,7 @@ func TestStoreLifecycleAndIdempotency(t *testing.T) {
 	}
 
 	// Claim and complete.
-	jobs, err = st.ClaimDownloadBatch([]int{2}, "", 5, false, false, 10)
+	jobs, err = st.ClaimDownloadBatch([]int{2}, "", 5, false, false, ClaimCursor{}, 10)
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("re-claim failed: %v", err)
 	}

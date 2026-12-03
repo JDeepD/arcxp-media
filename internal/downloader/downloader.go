@@ -203,10 +203,11 @@ func (d *Downloader) Run(ctx context.Context) (Stats, error) {
 		}()
 	}
 
-	// Producer loop: claim batches from SQLite until empty or canceled.
+	// Producer loop: claim batches from SQLite in forward (created_at, remote_id) order
+	// until empty, limit is reached, or canceled.
 	var producerErr error
 	var totalClaimed int
-	seenForce := make(map[string]bool)
+	var cursor store.ClaimCursor
 
 	for {
 		if ctx.Err() != nil {
@@ -229,6 +230,7 @@ func (d *Downloader) Run(ctx context.Context) (Stats, error) {
 			d.opts.MaxAttempts,
 			d.opts.RetryFailed,
 			d.opts.Force,
+			cursor,
 			claimLimit,
 		)
 		if err != nil {
@@ -239,33 +241,20 @@ func (d *Downloader) Run(ctx context.Context) (Stats, error) {
 			break
 		}
 
-		pushed := 0
+		last := batch[len(batch)-1]
+		cursor = store.ClaimCursor{
+			CreatedAt: last.CreatedAt,
+			RemoteID:  last.RemoteID,
+		}
+
 		for _, job := range batch {
-			if d.opts.Force {
-				if seenForce[job.RemoteID] {
-					// Already redownloaded in this --force run; restore without looping.
-					resultsCh <- store.DownloadResult{
-						RemoteID: job.RemoteID,
-						Status:   store.AssetCompleted,
-					}
-					continue
-				}
-				seenForce[job.RemoteID] = true
-			}
 			select {
 			case jobsCh <- job:
 				totalClaimed++
-				pushed++
 			case <-ctx.Done():
-				// Requeue jobs we claimed but never dispatched.
-				resultsCh <- store.DownloadResult{
-					RemoteID: job.RemoteID,
-					Status:   store.AssetPending,
-				}
+				// Restore jobs we claimed but never dispatched without clobbering metadata.
+				resultsCh <- restoreJobResult(job)
 			}
-		}
-		if pushed == 0 && d.opts.Force {
-			break
 		}
 	}
 
@@ -291,6 +280,18 @@ func (d *Downloader) Run(ctx context.Context) (Stats, error) {
 		return stats, writerErr
 	}
 	return stats, ctx.Err()
+}
+
+func restoreJobResult(job store.DownloadJob) store.DownloadResult {
+	status := job.PrevStatus
+	if status == "" || status == store.AssetInProgress {
+		status = store.AssetPending
+	}
+	return store.DownloadResult{
+		RemoteID:      job.RemoteID,
+		Status:        status,
+		RestoreStatus: true,
+	}
 }
 
 func (d *Downloader) snapshot(started time.Time) Stats {
@@ -358,29 +359,23 @@ func (d *Downloader) processOne(ctx context.Context, job store.DownloadJob) stor
 	}
 
 	if ctx.Err() != nil {
-		return store.DownloadResult{
-			RemoteID: job.RemoteID,
-			Status:   store.AssetPending,
-		}
+		return restoreJobResult(job)
 	}
 
 	// Wait for any global adaptive backoff triggered by 429/503.
 	if err := d.waitBackoff(ctx); err != nil {
-		return store.DownloadResult{RemoteID: job.RemoteID, Status: store.AssetPending}
+		return restoreJobResult(job)
 	}
 	if d.rpsLimiter != nil {
 		if err := d.rpsLimiter.Wait(ctx); err != nil {
-			return store.DownloadResult{RemoteID: job.RemoteID, Status: store.AssetPending}
+			return restoreJobResult(job)
 		}
 	}
 
 	size, statusCode, mimeType, etag, err := d.downloadFile(ctx, job.URL, destPath, job.Attempts)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
-			return store.DownloadResult{
-				RemoteID: job.RemoteID,
-				Status:   store.AssetPending,
-			}
+			return restoreJobResult(job)
 		}
 		d.failed.Add(1)
 		return store.DownloadResult{
