@@ -372,3 +372,59 @@ func TestPruneBackupsKeepsNewestAndPreservesUnrelatedFiles(t *testing.T) {
 		t.Errorf("unrelated file was removed: %v", err)
 	}
 }
+
+func TestStreamBackfillSinceNormalizesTimezone(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_, _ = st.UpsertSeedBatch([]SeedItem{
+		{RemoteID: "S1", URL: "https://cdn/S1.jpg", PoolRel: "myorg/S1.jpg", BlogID: 1, SiteSlug: "main", DestRel: "myorg/S1.jpg"},
+		{RemoteID: "S2", URL: "https://cdn/S2.jpg", PoolRel: "myorg/S2.jpg", BlogID: 1, SiteSlug: "main", DestRel: "myorg/S2.jpg"},
+	})
+	_ = st.ApplyDownloadResults([]DownloadResult{
+		{RemoteID: "S1", Status: AssetCompleted, FileSize: 100, IncAttempt: true},
+		{RemoteID: "S2", Status: AssetCompleted, FileSize: 200, IncAttempt: true},
+	})
+	cands, _ := st.ListPackCandidates(1, 0, 10)
+	_ = st.CommitChunk(ChunkRecord{
+		ChunkName: "chunk_0001.zip", BlogID: 1, SiteSlug: "main", ChunkSeq: 1,
+		FilePath: "/tmp/c1.zip", FileCount: 1, TotalBytes: 100, ZipBytes: 120,
+	}, []int64{cands[0].PlacementID})
+	_ = st.CommitChunk(ChunkRecord{
+		ChunkName: "chunk_0002.zip", BlogID: 1, SiteSlug: "main", ChunkSeq: 2,
+		FilePath: "/tmp/c2.zip", FileCount: 1, TotalBytes: 200, ZipBytes: 220,
+	}, []int64{cands[1].PlacementID})
+
+	// Set exact UTC imported_at timestamps: chunk 1 at 10:00Z, chunk 2 at 12:00Z.
+	_, _ = st.DB().Exec(`UPDATE chunks SET status='imported', imported_at='2026-06-01T10:00:00Z' WHERE chunk_name='chunk_0001.zip'`)
+	_, _ = st.DB().Exec(`UPDATE chunks SET status='imported', imported_at='2026-06-01T12:00:00Z' WHERE chunk_name='chunk_0002.zip'`)
+
+	// 16:30+05:30 == 11:00:00Z -> must include ONLY chunk 2 (12:00Z) and exclude chunk 1 (10:00Z).
+	var got []string
+	n, err := st.StreamBackfillRows(nil, "2026-06-01T16:30:00+05:30", func(r BackfillRow) error {
+		got = append(got, r.RemoteID)
+		return nil
+	})
+	if err != nil || n != 1 || got[0] != "S2" {
+		t.Fatalf("expected only S2 for +05:30 offset, got n=%d ids=%v err=%v", n, got, err)
+	}
+
+	// Fractional instant 10:00:00.500Z must exclude 10:00:00Z and include 12:00:00Z.
+	got = nil
+	n, err = st.StreamBackfillRows(nil, "2026-06-01T10:00:00.500Z", func(r BackfillRow) error {
+		got = append(got, r.RemoteID)
+		return nil
+	})
+	if err != nil || n != 1 || got[0] != "S2" {
+		t.Fatalf("expected only S2 for fractional since, got n=%d ids=%v err=%v", n, got, err)
+	}
+
+	// Invalid --since must return an error.
+	if _, err := st.StreamBackfillRows(nil, "not-a-timestamp", func(r BackfillRow) error { return nil }); err == nil {
+		t.Fatalf("expected error on invalid --since")
+	}
+}

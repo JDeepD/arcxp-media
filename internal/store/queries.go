@@ -3,6 +3,7 @@ package store
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 // SeedItem is a single (asset + site placement) record produced by a seeder.
@@ -775,8 +776,39 @@ type BackfillRow struct {
 	ImportedAt string `json:"imported_at"`
 }
 
+// NormalizeSinceUTC parses an RFC3339/RFC3339Nano or YYYY-MM-DD timestamp and
+// returns its canonical UTC RFC3339 representation for comparing against chunks.imported_at.
+func NormalizeSinceUTC(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if len(s) == 10 {
+		if t, err := time.Parse("2006-01-02", s); err == nil {
+			return t.UTC().Format(time.RFC3339), nil
+		}
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			u := t.UTC()
+			if u.Nanosecond() > 0 {
+				// chunks.imported_at has second precision; round fractional --since up so
+				// timestamps strictly before the fractional instant are excluded.
+				u = u.Truncate(time.Second).Add(time.Second)
+			}
+			return u.Format(time.RFC3339), nil
+		}
+	}
+	return "", fmt.Errorf("invalid --since timestamp %q (expected RFC3339 or YYYY-MM-DD)", raw)
+}
+
 // StreamBackfillRows invokes fn for every placement whose chunk has been imported.
 func (s *Store) StreamBackfillRows(blogIDs []int, since string, fn func(BackfillRow) error) (int64, error) {
+	normSince, err := NormalizeSinceUTC(since)
+	if err != nil {
+		return 0, err
+	}
+
 	q := `
 SELECT p.blog_id, p.site_slug, COALESCE(p.wp_post_id, 0), p.remote_id, p.dest_rel,
        COALESCE(a.file_size, 0), COALESCE(a.mime_type, ''), c.chunk_name, COALESCE(c.imported_at, '')
@@ -790,9 +822,9 @@ WHERE c.status IN ('imported', 'deleted')`
 		q += fmt.Sprintf(` AND p.blog_id IN (%s)`, placeholders(len(blogIDs)))
 		args = append(args, intArgs(blogIDs)...)
 	}
-	if since != "" {
+	if normSince != "" {
 		q += ` AND c.imported_at >= ?`
-		args = append(args, since)
+		args = append(args, normSince)
 	}
 	q += ` ORDER BY p.blog_id ASC, p.id ASC`
 

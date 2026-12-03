@@ -42,6 +42,11 @@ _wp_attachment_metadata['filesize'] without touching disk or remote HEAD request
 				return err
 			}
 
+			normSince, err := store.NormalizeSinceUTC(since)
+			if err != nil {
+				return err
+			}
+
 			st, err := openStore()
 			if err != nil {
 				return err
@@ -76,7 +81,7 @@ _wp_attachment_metadata['filesize'] without touching disk or remote HEAD request
 			}
 
 			enc := json.NewEncoder(w)
-			count, err := st.StreamBackfillRows(config.BlogIDs(sites), since, func(row store.BackfillRow) error {
+			count, err := st.StreamBackfillRows(config.BlogIDs(sites), normSince, func(row store.BackfillRow) error {
 				return enc.Encode(row)
 			})
 			for _, fn := range closeFns {
