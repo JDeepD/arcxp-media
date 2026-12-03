@@ -621,12 +621,12 @@ func (s *Store) UpdateChunkStatus(chunkName, status string, incAttempt bool, err
 UPDATE chunks
 SET status = 'imported',
     attempts = attempts + ?,
-    error = NULL,
+    error = ?,
     vip_log_path = COALESCE(NULLIF(?, ''), vip_log_path),
     imported_at = ?,
     updated_at = ?
 WHERE chunk_name = ?
-`, inc, vipLogPath, now, now, chunkName)
+`, inc, nullIfEmpty(errMsg), vipLogPath, now, now, chunkName)
 		return err
 	}
 
@@ -640,6 +640,68 @@ SET status = ?,
 WHERE chunk_name = ?
 `, status, inc, nullIfEmpty(errMsg), vipLogPath, now, chunkName)
 	return err
+}
+
+// MarkChunkPlacementsImportFailed atomically marks specific placements inside
+// chunkName as SKIPPED:vip-import-error so export-backfill never clears stubs
+// for files that failed during VIP media import.
+//
+// If requireAllMatched is true and not every unique destRel matched a placement
+// in chunkName (or matchedPaths < minExpected), the transaction is rolled back
+// with zero mutations so the caller can fail closed cleanly.
+func (s *Store) MarkChunkPlacementsImportFailed(chunkName string, destRels []string, minExpected int, requireAllMatched bool) (matchedPaths int, rowsUpdated int64, committed bool, err error) {
+	seen := make(map[string]bool, len(destRels))
+	unique := make([]string, 0, len(destRels))
+	for _, rel := range destRels {
+		rel = strings.TrimSpace(rel)
+		if rel == "" || seen[rel] {
+			continue
+		}
+		seen[rel] = true
+		unique = append(unique, rel)
+	}
+	if len(unique) == 0 {
+		return 0, 0, false, nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("begin mark import failed tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.Prepare(`
+UPDATE placements
+SET zip_chunk = 'SKIPPED:vip-import-error',
+    updated_at = ?
+WHERE zip_chunk = ? AND dest_rel = ?
+`)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	defer stmt.Close()
+
+	now := nowUTC()
+	for _, rel := range unique {
+		res, execErr := stmt.Exec(now, chunkName, rel)
+		if execErr != nil {
+			return 0, 0, false, fmt.Errorf("mark import failed placement %q in %s: %w", rel, chunkName, execErr)
+		}
+		n, _ := res.RowsAffected()
+		if n > 0 {
+			matchedPaths++
+			rowsUpdated += n
+		}
+	}
+
+	if requireAllMatched && (matchedPaths != len(unique) || (minExpected > 0 && matchedPaths < minExpected)) {
+		return matchedPaths, 0, false, nil
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, 0, false, fmt.Errorf("commit mark import failed tx: %w", err)
+	}
+	return matchedPaths, rowsUpdated, true, nil
 }
 
 // BackfillRow is one imported placement exported for WordPress stub cleanup.

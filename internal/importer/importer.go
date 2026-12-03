@@ -57,6 +57,7 @@ type Summary struct {
 	ChunksImported int
 	ChunksFailed   int
 	ChunksDeleted  int
+	FilesFailed    int
 }
 
 // Run sequentially imports packed zip chunks into WordPress VIP under an exclusive flock.
@@ -134,6 +135,8 @@ func Run(ctx context.Context, st *store.Store, opts Options) (Summary, error) {
 		var lastErr error
 		var lastLogPath string
 		succeeded := false
+		partialFailures := 0
+		var partialWarning string
 
 		for attempt := 1; attempt <= opts.MaxRetries; attempt++ {
 			if err := ctx.Err(); err != nil {
@@ -161,7 +164,40 @@ func Run(ctx context.Context, st *store.Store, opts Options) (Summary, error) {
 			_ = logFile.Close()
 
 			if runErr == nil {
-				succeeded = true
+				rep, inspectErr := inspectImportLog(logPath)
+				if inspectErr != nil {
+					lastErr = fmt.Errorf("inspect vip import log: %w", inspectErr)
+					opts.LogFn("chunk %s attempt %d failed: %v", ch.ChunkName, attempt, lastErr)
+					break
+				}
+				if !rep.hasErrors() {
+					succeeded = true
+					break
+				}
+
+				// Account for per-file VIP import errors so export-backfill never clears
+				// stubs for files that failed to upload. If we cannot account for every
+				// failed file, fail closed immediately without re-uploading the zip.
+				if !rep.HasUnknownErrors && len(rep.FailedDestRels) > 0 {
+					matched, _, committed, markErr := st.MarkChunkPlacementsImportFailed(ch.ChunkName, rep.FailedDestRels, rep.ReportedFailures, true)
+					if markErr != nil {
+						lastErr = fmt.Errorf("record failed placements: %w", markErr)
+						opts.LogFn("chunk %s attempt %d failed: %v", ch.ChunkName, attempt, lastErr)
+						break
+					}
+					if committed {
+						partialFailures = matched
+						partialWarning = fmt.Sprintf("imported with %d file error(s) marked SKIPPED:vip-import-error (see %s)", matched, logPath)
+						succeeded = true
+						break
+					}
+					lastErr = fmt.Errorf("vip reported %d file error(s) (%d parsed, %d matched in chunk); failing closed to protect stubs (see %s)",
+						rep.ReportedFailures, len(rep.FailedDestRels), matched, logPath)
+				} else {
+					lastErr = fmt.Errorf("vip reported per-file import errors (%d failed) without identifiable file paths; failing closed to protect stubs (see %s)",
+						rep.ReportedFailures, logPath)
+				}
+				opts.LogFn("chunk %s attempt %d failed: %v", ch.ChunkName, attempt, lastErr)
 				break
 			}
 			lastErr = runErr
@@ -185,13 +221,18 @@ func Run(ctx context.Context, st *store.Store, opts Options) (Summary, error) {
 			return sum, fmt.Errorf("chunk %s failed after %d attempts: %v (see %s)", ch.ChunkName, opts.MaxRetries, lastErr, lastLogPath)
 		}
 
-		if err := st.UpdateChunkStatus(ch.ChunkName, store.ChunkImported, false, "", lastLogPath); err != nil {
+		if err := st.UpdateChunkStatus(ch.ChunkName, store.ChunkImported, false, partialWarning, lastLogPath); err != nil {
 			return sum, fmt.Errorf("mark chunk imported: %w", err)
 		}
 		sum.ChunksImported++
-		opts.LogFn("imported %s successfully", ch.ChunkName)
+		sum.FilesFailed += partialFailures
+		if partialFailures > 0 {
+			opts.LogFn("imported %s with %d per-file error(s) excluded from backfill (keeping local archive)", ch.ChunkName, partialFailures)
+		} else {
+			opts.LogFn("imported %s successfully", ch.ChunkName)
+		}
 
-		if opts.DeleteAfterImport && ch.FilePath != "" {
+		if opts.DeleteAfterImport && partialFailures == 0 && ch.FilePath != "" {
 			if err := os.Remove(ch.FilePath); err == nil {
 				_ = st.UpdateChunkStatus(ch.ChunkName, store.ChunkDeleted, false, "", lastLogPath)
 				sum.ChunksDeleted++

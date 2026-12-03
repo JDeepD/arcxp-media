@@ -79,9 +79,9 @@ Tracks per-chunk status, attempts, error logs, and import timestamps in media.db
 				return err
 			}
 
-			fmt.Printf("import summary (%s): targeted=%d imported=%d failed=%d deleted=%d\n",
+			fmt.Printf("import summary (%s): targeted=%d imported=%d failed=%d deleted=%d file_errors=%d\n",
 				time.Since(started).Round(time.Millisecond),
-				sum.ChunksTargeted, sum.ChunksImported, sum.ChunksFailed, sum.ChunksDeleted)
+				sum.ChunksTargeted, sum.ChunksImported, sum.ChunksFailed, sum.ChunksDeleted, sum.FilesFailed)
 			return nil
 		},
 	}
@@ -95,7 +95,7 @@ Tracks per-chunk status, attempts, error logs, and import timestamps in media.db
 	f.StringVar(&chunkName, "chunk", "", "Import one specific chunk name (e.g. chunk_0001.zip or site02_blog_chunk_0001.zip)")
 	f.BoolVar(&overwrite, "overwrite", false, "Pass --overwriteExistingFiles to vip import media")
 	f.BoolVar(&saveErrorLog, "save-error-log", true, "Pass --saveErrorLog to vip import media")
-	f.BoolVar(&exportErrorsJSON, "export-errors-json", false, "Pass --exportFileErrorsToJson to vip import media")
+	f.BoolVar(&exportErrorsJSON, "export-errors-json", true, "Pass --exportFileErrorsToJson to vip import media")
 	f.StringArrayVar(&extraArgs, "extra-arg", nil, "Extra argument passed verbatim to vip import media (repeatable)")
 	f.IntVar(&maxRetries, "max-retries", cfg.ImportMaxRetries, "Max retries per chunk (ARCXP_MEDIA_IMPORT_MAX_RETRIES)")
 	f.IntVar(&retryDelaySec, "retry-delay", cfg.ImportRetryDelay, "Delay in seconds before retrying a failed chunk (ARCXP_MEDIA_IMPORT_RETRY_DELAY_SEC)")

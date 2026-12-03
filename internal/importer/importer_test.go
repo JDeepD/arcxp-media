@@ -3,6 +3,7 @@ package importer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -16,13 +17,18 @@ import (
 type mockRunner struct {
 	calls    int
 	failOnce bool
+	output   string
 	lastArgs []string
 }
 
 func (m *mockRunner) Run(ctx context.Context, bin string, args []string, logWriter io.Writer) error {
 	m.calls++
 	m.lastArgs = append([]string(nil), args...)
-	_, _ = logWriter.Write([]byte("mock vip import output\n"))
+	if m.output != "" {
+		_, _ = logWriter.Write([]byte(m.output))
+	} else {
+		_, _ = logWriter.Write([]byte("mock vip import output\n"))
+	}
 	if m.failOnce && m.calls == 1 {
 		return errors.New("transient VIP 502")
 	}
@@ -104,5 +110,183 @@ func TestImporterRetryDeleteAndLock(t *testing.T) {
 	})
 	if err != nil || n != 1 {
 		t.Fatalf("expected 1 backfill row after delete-after-import, got n=%d err=%v", n, err)
+	}
+}
+
+func TestImporterPerFileErrorsJSONExcludesFailedFromBackfill(t *testing.T) {
+	dir := t.TempDir()
+	logsDir := filepath.Join(dir, "logs")
+	zipPath := filepath.Join(dir, "site02_pilot_chunk_0001.zip")
+	if err := os.WriteFile(zipPath, []byte("zipdata"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	errJSONPath := filepath.Join(dir, "media-import-errors.json")
+	if err := os.WriteFile(errJSONPath, []byte(`[{"file":"uploads/sites/2/myorg/BAD.jpg","error":"corrupt image"}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_, _ = st.UpsertSeedBatch([]store.SeedItem{
+		{RemoteID: "OK1", URL: "https://cdn/myorg/OK1.jpg", PoolRel: "myorg/OK1.jpg", BlogID: 2, SiteSlug: "pilot", WPPostID: 10, DestRel: "sites/2/myorg/OK1.jpg"},
+		{RemoteID: "BAD", URL: "https://cdn/myorg/BAD.jpg", PoolRel: "myorg/BAD.jpg", BlogID: 2, SiteSlug: "pilot", WPPostID: 11, DestRel: "sites/2/myorg/BAD.jpg"},
+	})
+	_, _ = st.DB().Exec(`UPDATE assets SET status='completed', file_size=500`)
+	cands, _ := st.ListPackCandidates(2, 0, 10)
+	if err := st.CommitChunk(store.ChunkRecord{
+		ChunkName: "site02_pilot_chunk_0001.zip",
+		BlogID:    2, SiteSlug: "pilot", ChunkSeq: 1,
+		FilePath: zipPath, FileCount: 2, TotalBytes: 1000, ZipBytes: 1100,
+	}, []int64{cands[0].PlacementID, cands[1].PlacementID}); err != nil {
+		t.Fatal(err)
+	}
+
+	// VIP exits 0, reports 1 file failed, and writes JSON error list.
+	mr := &mockRunner{
+		output: fmt.Sprintf("Total files imported: 1\nFiles failed: 1\nMedia import completed with errors\nFile errors exported to: %s\n", errJSONPath),
+	}
+	sum, err := Run(context.Background(), st, Options{
+		VIPApp:            "my-app.production",
+		LogsDir:           logsDir,
+		ExportErrorsJSON:  true,
+		DeleteAfterImport: true, // must NOT delete zip when per-file errors occurred
+		Runner:            mr,
+	})
+	if err != nil {
+		t.Fatalf("expected partial import to succeed with failed file excluded, got: %v", err)
+	}
+	if sum.ChunksImported != 1 || sum.FilesFailed != 1 || sum.ChunksDeleted != 0 {
+		t.Fatalf("unexpected summary: %+v", sum)
+	}
+	// Local archive must be preserved on partial failure.
+	if _, err := os.Stat(zipPath); err != nil {
+		t.Fatalf("expected local zip preserved on partial file errors: %v", err)
+	}
+
+	// export-backfill MUST emit ONLY OK1 and exclude BAD.
+	var backfilled []string
+	n, err := st.StreamBackfillRows([]int{2}, "", func(r store.BackfillRow) error {
+		backfilled = append(backfilled, r.RemoteID)
+		return nil
+	})
+	if err != nil || n != 1 || backfilled[0] != "OK1" {
+		t.Fatalf("expected only OK1 in backfill, got n=%d ids=%v err=%v", n, backfilled, err)
+	}
+
+	// BAD must be recorded as SKIPPED:vip-import-error.
+	skipped, err := st.ListSkippedPlacements([]int{2})
+	if err != nil || len(skipped) != 1 || skipped[0].RemoteID != "BAD" || skipped[0].Reason != "SKIPPED:vip-import-error" {
+		t.Fatalf("expected BAD marked SKIPPED:vip-import-error, got %+v err=%v", skipped, err)
+	}
+}
+
+func TestImporterPerFileErrorsUnaccountedFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	logsDir := filepath.Join(dir, "logs")
+	zipPath := filepath.Join(dir, "site02_pilot_chunk_0001.zip")
+	if err := os.WriteFile(zipPath, []byte("zipdata"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_, _ = st.UpsertSeedBatch([]store.SeedItem{
+		{RemoteID: "OK1", URL: "https://cdn/myorg/OK1.jpg", PoolRel: "myorg/OK1.jpg", BlogID: 2, SiteSlug: "pilot", WPPostID: 10, DestRel: "sites/2/myorg/OK1.jpg"},
+		{RemoteID: "BAD", URL: "https://cdn/myorg/BAD.jpg", PoolRel: "myorg/BAD.jpg", BlogID: 2, SiteSlug: "pilot", WPPostID: 11, DestRel: "sites/2/myorg/BAD.jpg"},
+	})
+	_, _ = st.DB().Exec(`UPDATE assets SET status='completed', file_size=500`)
+	cands, _ := st.ListPackCandidates(2, 0, 10)
+	if err := st.CommitChunk(store.ChunkRecord{
+		ChunkName: "site02_pilot_chunk_0001.zip",
+		BlogID:    2, SiteSlug: "pilot", ChunkSeq: 1,
+		FilePath: zipPath, FileCount: 2, TotalBytes: 1000, ZipBytes: 1100,
+	}, []int64{cands[0].PlacementID, cands[1].PlacementID}); err != nil {
+		t.Fatal(err)
+	}
+
+	// VIP exits 0 and says 2 files failed, but only 1 path is listed (unaccounted failure).
+	mr := &mockRunner{
+		output: "Total files imported: 0\nFiles failed: 2\nERROR failed uploads/sites/2/myorg/BAD.jpg\n",
+	}
+	sum, err := Run(context.Background(), st, Options{
+		VIPApp:            "my-app.production",
+		LogsDir:           logsDir,
+		MaxRetries:        3,
+		RetryDelay:        1 * time.Millisecond,
+		DeleteAfterImport: true,
+		Runner:            mr,
+	})
+	if err == nil || !strings.Contains(err.Error(), "failing closed") {
+		t.Fatalf("expected fail-closed error, got: %v", err)
+	}
+	if mr.calls != 1 {
+		t.Fatalf("expected 1 attempt without re-uploading zip on exit-0 partial error, got %d", mr.calls)
+	}
+	if sum.ChunksFailed != 1 || sum.ChunksImported != 0 {
+		t.Fatalf("unexpected summary: %+v", sum)
+	}
+
+	// Backfill must emit 0 rows (chunk failed) and zero placements mutated on rollback.
+	n, err := st.StreamBackfillRows([]int{2}, "", func(r store.BackfillRow) error { return nil })
+	if err != nil || n != 0 {
+		t.Fatalf("expected 0 backfill rows on failed chunk, got n=%d err=%v", n, err)
+	}
+	skipped, err := st.ListSkippedPlacements([]int{2})
+	if err != nil || len(skipped) != 0 {
+		t.Fatalf("expected rollback leaving 0 skipped placements, got %+v err=%v", skipped, err)
+	}
+}
+
+func TestImporterZeroErrorsTextAndEmptyJSONPassesCleanly(t *testing.T) {
+	dir := t.TempDir()
+	logsDir := filepath.Join(dir, "logs")
+	zipPath := filepath.Join(dir, "chunk_0001.zip")
+	if err := os.WriteFile(zipPath, []byte("zipdata"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	emptyJSON := filepath.Join(dir, "empty-errors.json")
+	if err := os.WriteFile(emptyJSON, []byte("[]"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_, _ = st.UpsertSeedBatch([]store.SeedItem{
+		{RemoteID: "A1", URL: "https://cdn/myorg/A1.jpg", PoolRel: "myorg/A1.jpg", BlogID: 1, SiteSlug: "main", WPPostID: 1, DestRel: "myorg/A1.jpg"},
+	})
+	_, _ = st.DB().Exec(`UPDATE assets SET status='completed', file_size=100`)
+	cands, _ := st.ListPackCandidates(1, 0, 10)
+	_ = st.CommitChunk(store.ChunkRecord{
+		ChunkName: "chunk_0001.zip", BlogID: 1, SiteSlug: "main", ChunkSeq: 1,
+		FilePath: zipPath, FileCount: 1, TotalBytes: 100, ZipBytes: 200,
+	}, []int64{cands[0].PlacementID})
+
+	mr := &mockRunner{
+		output: fmt.Sprintf("Total files imported: 1\nFiles failed: 0\nFile errors exported to: %s\n", emptyJSON),
+	}
+	sum, err := Run(context.Background(), st, Options{
+		VIPApp:            "my-app.production",
+		LogsDir:           logsDir,
+		DeleteAfterImport: true,
+		Runner:            mr,
+	})
+	if err != nil {
+		t.Fatalf("expected clean import to pass, got: %v", err)
+	}
+	if sum.ChunksImported != 1 || sum.FilesFailed != 0 || sum.ChunksDeleted != 1 {
+		t.Fatalf("unexpected summary: %+v", sum)
 	}
 }
