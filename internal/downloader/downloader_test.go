@@ -1,8 +1,12 @@
 package downloader
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"image"
+	"image/jpeg"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -726,4 +730,94 @@ func TestDownloaderRejectsTruncatedContentLengthAndChunkedStreams(t *testing.T) 
 	if err != nil || string(data) != "chunk-one-chunk-two" {
 		t.Fatalf("VALID_CHUNKED.jpg content mismatch: %q err=%v", string(data), err)
 	}
+}
+
+func TestDownloaderExtractsImageDimensionsAndExistingFastPath(t *testing.T) {
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, image.NewRGBA(image.Rect(0, 0, 320, 180))); err != nil {
+		t.Fatal(err)
+	}
+	var jpgBuf bytes.Buffer
+	if err := jpeg.Encode(&jpgBuf, image.NewRGBA(image.Rect(0, 0, 640, 480)), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/myorg/IMG.png":
+			// Deliberately send generic octet-stream to verify image/* fallback.
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(pngBuf.Bytes())
+		case "/myorg/IMG.jpg":
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write(jpgBuf.Bytes())
+		case "/myorg/RAW.bin":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write([]byte("not-an-image-payload"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	poolDir := filepath.Join(dir, "pool")
+	// Pre-place an existing PNG in pool/ to verify the skip-existing fast-path also records width/height.
+	existingPath := filepath.Join(poolDir, "myorg", "EXISTING.png")
+	if err := os.MkdirAll(filepath.Dir(existingPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(existingPath, pngBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_, err = st.UpsertSeedBatch([]store.SeedItem{
+		{RemoteID: "PNG1", URL: srv.URL + "/myorg/IMG.png", PoolRel: "myorg/IMG.png", BlogID: 1, SiteSlug: "main", DestRel: "myorg/IMG.png"},
+		{RemoteID: "JPG1", URL: srv.URL + "/myorg/IMG.jpg", PoolRel: "myorg/IMG.jpg", BlogID: 1, SiteSlug: "main", DestRel: "myorg/IMG.jpg"},
+		{RemoteID: "RAW1", URL: srv.URL + "/myorg/RAW.bin", PoolRel: "myorg/RAW.bin", BlogID: 1, SiteSlug: "main", DestRel: "myorg/RAW.bin"},
+		{RemoteID: "EXIST1", URL: srv.URL + "/should-not-hit", PoolRel: "myorg/EXISTING.png", BlogID: 1, SiteSlug: "main", DestRel: "myorg/EXISTING.png"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dl := New(st, Options{
+		PoolDir:     poolDir,
+		Concurrency: 4,
+		Timeout:     5 * time.Second,
+		HTTPClient:  srv.Client(),
+	})
+	stats, err := dl.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if stats.Completed != 4 || stats.Existing != 1 || stats.Failed != 0 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+
+	check := func(id string, wantW, wantH int, wantMime string) {
+		t.Helper()
+		var w, h int
+		var mime string
+		err := st.DB().QueryRow(
+			`SELECT COALESCE(width, 0), COALESCE(height, 0), COALESCE(mime_type, '') FROM assets WHERE remote_id = ?`, id,
+		).Scan(&w, &h, &mime)
+		if err != nil {
+			t.Fatalf("query %s: %v", id, err)
+		}
+		if w != wantW || h != wantH || mime != wantMime {
+			t.Errorf("%s: got (%dx%d, %q), want (%dx%d, %q)", id, w, h, mime, wantW, wantH, wantMime)
+		}
+	}
+
+	check("PNG1", 320, 180, "image/png")
+	check("JPG1", 640, 480, "image/jpeg")
+	check("RAW1", 0, 0, "application/octet-stream")
+	check("EXIST1", 320, 180, "image/png")
 }

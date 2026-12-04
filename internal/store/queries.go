@@ -13,6 +13,8 @@ type SeedItem struct {
 	URL        string
 	PoolRel    string
 	MimeType   string
+	Width      int
+	Height     int
 	RmtCreated string
 	RmtMod     string
 
@@ -47,8 +49,8 @@ func (s *Store) UpsertSeedBatch(items []SeedItem) (SeedStats, error) {
 
 	assetStmt, err := tx.Prepare(`
 INSERT INTO assets (
-    remote_id, source_type, url, pool_rel, status, mime_type, rmt_created, rmt_modified, created_at, updated_at
-) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
+    remote_id, source_type, url, pool_rel, status, mime_type, width, height, rmt_created, rmt_modified, created_at, updated_at
+) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(remote_id) DO UPDATE SET
     source_type  = COALESCE(NULLIF(excluded.source_type, ''), assets.source_type),
     url          = COALESCE(NULLIF(excluded.url, ''), assets.url),
@@ -58,6 +60,8 @@ ON CONFLICT(remote_id) DO UPDATE SET
         ELSE assets.pool_rel
     END,
     mime_type    = COALESCE(NULLIF(assets.mime_type, ''), excluded.mime_type),
+    width        = COALESCE(NULLIF(assets.width, 0), excluded.width),
+    height       = COALESCE(NULLIF(assets.height, 0), excluded.height),
     rmt_created  = COALESCE(NULLIF(assets.rmt_created, ''), excluded.rmt_created),
     rmt_modified = CASE
         WHEN excluded.rmt_modified != '' AND (assets.rmt_modified IS NULL OR excluded.rmt_modified > assets.rmt_modified)
@@ -118,7 +122,8 @@ ON CONFLICT(blog_id, remote_id) DO UPDATE SET
 			existed := checkAssetStmt.QueryRow(it.RemoteID).Scan(&dummy) == nil
 			if _, err := assetStmt.Exec(
 				it.RemoteID, srcType, it.URL, it.PoolRel,
-				nullIfEmpty(it.MimeType), nullIfEmpty(it.RmtCreated), nullIfEmpty(it.RmtMod),
+				nullIfEmpty(it.MimeType), nullIfZero(it.Width), nullIfZero(it.Height),
+				nullIfEmpty(it.RmtCreated), nullIfEmpty(it.RmtMod),
 				now, now,
 			); err != nil {
 				return stats, fmt.Errorf("upsert asset %s: %w", it.RemoteID, err)
@@ -332,6 +337,8 @@ type DownloadResult struct {
 	Status        string // completed | failed | pending (re-queued on shutdown)
 	HTTPStatus    int
 	FileSize      int64
+	Width         int
+	Height        int
 	MimeType      string
 	ETag          string
 	ErrMsg        string
@@ -357,6 +364,8 @@ SET status = 'completed',
     attempts = attempts + ?,
     http_status = COALESCE(NULLIF(?, 0), http_status),
     file_size = CASE WHEN ? > 0 THEN ? ELSE file_size END,
+    width = CASE WHEN ? > 0 THEN ? ELSE width END,
+    height = CASE WHEN ? > 0 THEN ? ELSE height END,
     mime_type = COALESCE(NULLIF(?, ''), mime_type),
     etag = COALESCE(NULLIF(?, ''), etag),
     error = NULL,
@@ -412,7 +421,9 @@ WHERE remote_id = ?
 		}
 		if r.Status == AssetCompleted {
 			if _, err := stmtCompleted.Exec(
-				inc, r.HTTPStatus, r.FileSize, r.FileSize, r.MimeType, r.ETag, now, now, r.RemoteID,
+				inc, r.HTTPStatus, r.FileSize, r.FileSize,
+				r.Width, r.Width, r.Height, r.Height,
+				r.MimeType, r.ETag, now, now, r.RemoteID,
 			); err != nil {
 				return fmt.Errorf("update completed %s: %w", r.RemoteID, err)
 			}
@@ -798,6 +809,8 @@ type BackfillRow struct {
 	RemoteID   string `json:"remote_id"`
 	DestRel    string `json:"dest_rel"`
 	FileSize   int64  `json:"file_size"`
+	Width      int    `json:"width,omitempty"`
+	Height     int    `json:"height,omitempty"`
 	MimeType   string `json:"mime_type,omitempty"`
 	ChunkName  string `json:"chunk_name"`
 	ImportedAt string `json:"imported_at"`
@@ -838,7 +851,8 @@ func (s *Store) StreamBackfillRows(blogIDs []int, since string, fn func(Backfill
 
 	q := `
 SELECT p.blog_id, p.site_slug, COALESCE(p.wp_post_id, 0), p.remote_id, p.dest_rel,
-       COALESCE(a.file_size, 0), COALESCE(a.mime_type, ''), c.chunk_name, COALESCE(c.imported_at, '')
+       COALESCE(a.file_size, 0), COALESCE(a.width, 0), COALESCE(a.height, 0),
+       COALESCE(a.mime_type, ''), c.chunk_name, COALESCE(c.imported_at, '')
 FROM placements p
 INNER JOIN assets a ON a.remote_id = p.remote_id
 INNER JOIN chunks c ON c.chunk_name = p.zip_chunk
@@ -866,7 +880,7 @@ WHERE c.status IN ('imported', 'deleted')`
 		var r BackfillRow
 		if err := rows.Scan(
 			&r.BlogID, &r.SiteSlug, &r.WPPostID, &r.RemoteID, &r.DestRel,
-			&r.FileSize, &r.MimeType, &r.ChunkName, &r.ImportedAt,
+			&r.FileSize, &r.Width, &r.Height, &r.MimeType, &r.ChunkName, &r.ImportedAt,
 		); err != nil {
 			return n, err
 		}
@@ -1085,4 +1099,11 @@ func nullIfEmpty(s string) any {
 		return nil
 	}
 	return s
+}
+
+func nullIfZero(n int) any {
+	if n <= 0 {
+		return nil
+	}
+	return n
 }

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -449,5 +450,98 @@ func TestMetaTableTracksSchemaVersion(t *testing.T) {
 	}
 	if got, err := st.GetMeta("last_note"); err != nil || got != "hello" {
 		t.Fatalf("expected last_note=hello, got %q (err=%v)", got, err)
+	}
+}
+
+func TestStoreAutoMigratesV2ToV3AndExportsDimensions(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "legacy.db")
+
+	// Create a legacy v2 assets table without width/height columns.
+	rawDB, err := sql.Open("sqlite", "file:"+dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = rawDB.Exec(`
+CREATE TABLE assets (
+    remote_id TEXT PRIMARY KEY,
+    source_type TEXT NOT NULL DEFAULT 'photo',
+    url TEXT NOT NULL,
+    pool_rel TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    http_status INTEGER,
+    error TEXT,
+    mime_type TEXT,
+    file_size INTEGER,
+    etag TEXT,
+    rmt_created TEXT,
+    rmt_modified TEXT,
+    downloaded_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+INSERT INTO assets (remote_id, url, pool_rel, status, created_at, updated_at)
+VALUES ('OLD1', 'https://cdn/OLD1.jpg', 'myorg/OLD1.jpg', 'pending', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+`)
+	_ = rawDB.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Opening via store.Open must seamlessly add width/height and bump schema_version.
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open legacy DB: %v", err)
+	}
+	defer st.Close()
+
+	ver, err := st.GetMeta("schema_version")
+	if err != nil || ver != SchemaVersion {
+		t.Fatalf("expected schema_version=%q, got %q (err=%v)", SchemaVersion, ver, err)
+	}
+
+	// Seed a placement + another photo with initial width/height, then update dimensions on download.
+	if _, err := st.UpsertSeedBatch([]SeedItem{
+		{RemoteID: "OLD1", URL: "https://cdn/OLD1.jpg", PoolRel: "myorg/OLD1.jpg", Width: 800, Height: 600, BlogID: 1, SiteSlug: "main", DestRel: "myorg/OLD1.jpg"},
+		{RemoteID: "NEW1", URL: "https://cdn/NEW1.png", PoolRel: "myorg/NEW1.png", Width: 100, Height: 200, BlogID: 1, SiteSlug: "main", DestRel: "myorg/NEW1.png"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Download result overrides OLD1 dimensions with verified binary dimensions and keeps NEW1's seeded dims when 0.
+	if err := st.ApplyDownloadResults([]DownloadResult{
+		{RemoteID: "OLD1", Status: AssetCompleted, HTTPStatus: 200, FileSize: 4096, Width: 1920, Height: 1080, MimeType: "image/jpeg", IncAttempt: true},
+		{RemoteID: "NEW1", Status: AssetCompleted, HTTPStatus: 200, FileSize: 2048, Width: 0, Height: 0, MimeType: "image/png", IncAttempt: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cands, err := st.ListPackCandidates(1, 0, 10)
+	if err != nil || len(cands) != 2 {
+		t.Fatalf("ListPackCandidates: %+v err=%v", cands, err)
+	}
+	if err := st.CommitChunk(ChunkRecord{
+		ChunkName: "chunk_0001.zip", BlogID: 1, SiteSlug: "main", ChunkSeq: 1,
+		FilePath: "/tmp/c1.zip", FileCount: 2, TotalBytes: 6144, ZipBytes: 6300,
+	}, []int64{cands[0].PlacementID, cands[1].PlacementID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`UPDATE chunks SET status='imported', imported_at='2026-06-01T12:00:00Z' WHERE chunk_name='chunk_0001.zip'`); err != nil {
+		t.Fatal(err)
+	}
+
+	byID := make(map[string]BackfillRow)
+	if _, err := st.StreamBackfillRows(nil, "", func(r BackfillRow) error {
+		byID[r.RemoteID] = r
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := byID["OLD1"]; got.Width != 1920 || got.Height != 1080 || got.FileSize != 4096 {
+		t.Fatalf("OLD1 backfill mismatch: %+v", got)
+	}
+	if got := byID["NEW1"]; got.Width != 100 || got.Height != 200 || got.FileSize != 2048 {
+		t.Fatalf("NEW1 backfill mismatch: %+v", got)
 	}
 }

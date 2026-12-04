@@ -27,11 +27,11 @@ func init() {
 	cmd := &cobra.Command{
 		Use:   "export-backfill",
 		Short: "Export imported placements as NDJSON[.gz] for WordPress stub backfill",
-		Long: `Streams (blog_id, site_slug, wp_post_id, remote_id, dest_rel, file_size, chunk_name, imported_at)
+		Long: `Streams (blog_id, site_slug, wp_post_id, remote_id, dest_rel, file_size, width, height, mime_type, chunk_name, imported_at)
 for every placement whose chunk has been imported into WordPress VIP.
 
 Feed the output into a WP-CLI backfill command to clear _arc_media_stub and set
-_wp_attachment_metadata['filesize'] without touching disk or remote HEAD requests.`,
+_wp_attachment_metadata (filesize, width, height) without touching disk or remote HEAD requests.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			reg, err := loadRegistry()
 			if err != nil {

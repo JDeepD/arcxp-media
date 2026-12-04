@@ -179,7 +179,7 @@ If hosting zips over HTTPS instead of passing local paths, add `--url-base https
 ```bash
 arcxp-media export-backfill --batch pilot --out logs/backfill-pilot.ndjson.gz
 ```
-Feed this NDJSON.gz into your WP-CLI backfill command to remove `_arc_media_stub` and record `_wp_attachment_metadata['filesize']`.
+Feed this NDJSON.gz into your WP-CLI backfill command to remove `_arc_media_stub` and record `_wp_attachment_metadata` (`filesize`, `width`, `height`).
 
 ---
 
@@ -209,7 +209,7 @@ arcxp-media export-backfill --batch pilot --since 2026-12-10T00:00:00Z --out log
 ## 6. SQLite Schema Reference (`media.db`)
 
 - **`assets`** (1 row per unique canonical binary in `pool/`):
-  `remote_id (PK), source_type, url, pool_rel, status (pending|in_progress|completed|failed|skipped), attempts, http_status, error, mime_type, file_size, etag, rmt_created, rmt_modified, downloaded_at, created_at, updated_at`
+  `remote_id (PK), source_type, url, pool_rel, status (pending|in_progress|completed|failed), attempts, http_status, error, mime_type, file_size, width, height, etag, rmt_created, rmt_modified, downloaded_at, created_at, updated_at`
 - **`placements`** (1 row per `(blog_id, remote_id)` attachment placement):
   `id (PK), remote_id (FK), blog_id, site_slug, wp_post_id, dest_rel, zip_chunk (NULL | <chunk_name> | SKIPPED:<reason>), created_at, updated_at`
 - **`chunks`** (1 row per sealed `.zip` archive):

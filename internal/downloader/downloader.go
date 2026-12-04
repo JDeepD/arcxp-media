@@ -4,6 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"math/rand"
 	"net"
@@ -16,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	_ "golang.org/x/image/webp"
 	"golang.org/x/time/rate"
 
 	"github.com/jdeepd/arcxp-media/internal/config"
@@ -395,12 +400,20 @@ func (d *Downloader) processOne(ctx context.Context, job store.DownloadJob) stor
 	// Fast-path: if file already exists with size > 0 on disk and not --force, mark completed.
 	if !d.opts.Force {
 		if info, err := os.Stat(destPath); err == nil && !info.IsDir() && info.Size() > 0 {
+			w, h, format := probeImageDimensions(destPath)
+			mimeType := ""
+			if format != "" {
+				mimeType = "image/" + format
+			}
 			d.existing.Add(1)
 			d.completed.Add(1)
 			return store.DownloadResult{
 				RemoteID: job.RemoteID,
 				Status:   store.AssetCompleted,
 				FileSize: info.Size(),
+				Width:    w,
+				Height:   h,
+				MimeType: mimeType,
 			}
 		}
 	}
@@ -419,7 +432,7 @@ func (d *Downloader) processOne(ctx context.Context, job store.DownloadJob) stor
 		}
 	}
 
-	size, statusCode, mimeType, etag, err := d.downloadFile(ctx, job.URL, destPath, job.Attempts)
+	size, statusCode, mimeType, etag, width, height, err := d.downloadFile(ctx, job.URL, destPath, job.Attempts)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 			return restoreJobResult(job)
@@ -444,19 +457,21 @@ func (d *Downloader) processOne(ctx context.Context, job store.DownloadJob) stor
 		Status:     store.AssetCompleted,
 		HTTPStatus: statusCode,
 		FileSize:   size,
+		Width:      width,
+		Height:     height,
 		MimeType:   mimeType,
 		ETag:       etag,
 		IncAttempt: true,
 	}
 }
 
-func (d *Downloader) downloadFile(ctx context.Context, rawURL, destPath string, prevAttempts int) (int64, int, string, string, error) {
+func (d *Downloader) downloadFile(ctx context.Context, rawURL, destPath string, prevAttempts int) (int64, int, string, string, int, int, error) {
 	reqCtx, reqCancel := context.WithCancel(ctx)
 	defer reqCancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return 0, 0, "", "", fmt.Errorf("build request: %w", err)
+		return 0, 0, "", "", 0, 0, fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("User-Agent", d.opts.UserAgent)
 
@@ -475,13 +490,13 @@ func (d *Downloader) downloadFile(ctx context.Context, rawURL, destPath string, 
 	}
 	if err != nil {
 		if hdrTimedOut.Load() && ctx.Err() == nil {
-			return 0, 0, "", "", fmt.Errorf("http get: response headers timed out after %s", d.opts.Timeout)
+			return 0, 0, "", "", 0, 0, fmt.Errorf("http get: response headers timed out after %s", d.opts.Timeout)
 		}
-		return 0, 0, "", "", fmt.Errorf("http get: %w", err)
+		return 0, 0, "", "", 0, 0, fmt.Errorf("http get: %w", err)
 	}
 	defer resp.Body.Close()
 	if hdrTimedOut.Load() && ctx.Err() == nil {
-		return 0, 0, "", "", fmt.Errorf("http get: response headers timed out after %s", d.opts.Timeout)
+		return 0, 0, "", "", 0, 0, fmt.Errorf("http get: response headers timed out after %s", d.opts.Timeout)
 	}
 
 	var errBodyReader io.Reader = resp.Body
@@ -499,21 +514,21 @@ func (d *Downloader) downloadFile(ctx context.Context, rawURL, destPath string, 
 		wait := parseRetryAfter(resp.Header.Get("Retry-After"), prevAttempts)
 		d.extendBackoff(wait)
 		_, _ = io.Copy(io.Discard, io.LimitReader(errBodyReader, 4096))
-		return 0, resp.StatusCode, "", "", fmt.Errorf("HTTP %d (backoff %s)", resp.StatusCode, wait.Round(time.Millisecond))
+		return 0, resp.StatusCode, "", "", 0, 0, fmt.Errorf("HTTP %d (backoff %s)", resp.StatusCode, wait.Round(time.Millisecond))
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(errBodyReader, 4096))
-		return 0, resp.StatusCode, "", "", fmt.Errorf("HTTP %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+		return 0, resp.StatusCode, "", "", 0, 0, fmt.Errorf("HTTP %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
 	}
 
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
-		return 0, resp.StatusCode, "", "", fmt.Errorf("mkdir %q: %w", filepath.Dir(destPath), err)
+		return 0, resp.StatusCode, "", "", 0, 0, fmt.Errorf("mkdir %q: %w", filepath.Dir(destPath), err)
 	}
 
 	f, err := os.CreateTemp(filepath.Dir(destPath), filepath.Base(destPath)+".*.part")
 	if err != nil {
-		return 0, resp.StatusCode, "", "", fmt.Errorf("create temp file for %q: %w", destPath, err)
+		return 0, resp.StatusCode, "", "", 0, 0, fmt.Errorf("create temp file for %q: %w", destPath, err)
 	}
 	partPath := f.Name()
 
@@ -534,30 +549,50 @@ func (d *Downloader) downloadFile(ctx context.Context, rawURL, destPath string, 
 	closeErr := f.Close()
 	if copyErr != nil {
 		_ = os.Remove(partPath)
-		return 0, resp.StatusCode, "", "", fmt.Errorf("read body: %w", copyErr)
+		return 0, resp.StatusCode, "", "", 0, 0, fmt.Errorf("read body: %w", copyErr)
 	}
 	if closeErr != nil {
 		_ = os.Remove(partPath)
-		return 0, resp.StatusCode, "", "", fmt.Errorf("close temp file: %w", closeErr)
+		return 0, resp.StatusCode, "", "", 0, 0, fmt.Errorf("close temp file: %w", closeErr)
 	}
 	if resp.ContentLength >= 0 && n != resp.ContentLength {
 		_ = os.Remove(partPath)
-		return 0, resp.StatusCode, "", "", fmt.Errorf("truncated download: got %d bytes, expected %d", n, resp.ContentLength)
+		return 0, resp.StatusCode, "", "", 0, 0, fmt.Errorf("truncated download: got %d bytes, expected %d", n, resp.ContentLength)
 	}
 	if n == 0 {
 		_ = os.Remove(partPath)
-		return 0, resp.StatusCode, "", "", fmt.Errorf("empty response body (0 bytes)")
+		return 0, resp.StatusCode, "", "", 0, 0, fmt.Errorf("empty response body (0 bytes)")
 	}
 
 	_ = os.Chmod(partPath, 0o644)
 	if err := os.Rename(partPath, destPath); err != nil {
 		_ = os.Remove(partPath)
-		return 0, resp.StatusCode, "", "", fmt.Errorf("rename temp file: %w", err)
+		return 0, resp.StatusCode, "", "", 0, 0, fmt.Errorf("rename temp file: %w", err)
 	}
 
+	width, height, format := probeImageDimensions(destPath)
 	mimeType := strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0])
+	if format != "" && !strings.HasPrefix(strings.ToLower(mimeType), "image/") {
+		mimeType = "image/" + format
+	}
 	etag := strings.Trim(resp.Header.Get("ETag"), `"`)
-	return n, resp.StatusCode, mimeType, etag, nil
+	return n, resp.StatusCode, mimeType, etag, width, height, nil
+}
+
+// probeImageDimensions reads image pixel dimensions from the file header without
+// decoding full pixel data. Supports JPEG, PNG, GIF, and WebP. Returns (0, 0, "")
+// for non-images or unsupported formats without failing the download.
+func probeImageDimensions(filePath string) (width, height int, format string) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return 0, 0, ""
+	}
+	defer f.Close()
+	cfg, fmtName, err := image.DecodeConfig(f)
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return 0, 0, ""
+	}
+	return cfg.Width, cfg.Height, fmtName
 }
 
 func (d *Downloader) extendBackoff(wait time.Duration) {

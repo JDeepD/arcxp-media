@@ -30,6 +30,8 @@ type ManifestRow struct {
 	DestRel      string `json:"dest_rel"`
 	URL          string `json:"url"`
 	MimeType     string `json:"mime_type"`
+	Width        int    `json:"width"`
+	Height       int    `json:"height"`
 	RmtCreated   string `json:"rmt_created"`
 	RmtModified  string `json:"rmt_modified"`
 }
@@ -303,6 +305,8 @@ func normalizeManifestRow(row ManifestRow, opts ManifestOptions, fromBound time.
 		URL:        dlURL,
 		PoolRel:    poolRel,
 		MimeType:   strings.TrimSpace(row.MimeType),
+		Width:      row.Width,
+		Height:     row.Height,
 		RmtCreated: NormalizeTimestampUTC(row.RmtCreated),
 		RmtMod:     NormalizeTimestampUTC(row.RmtModified),
 		BlogID:     blogID,

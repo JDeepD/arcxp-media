@@ -398,6 +398,8 @@ type arcPhotoPayload struct {
 	URL        string `json:"url"`
 	MimeType   string `json:"mime_type"`
 	Type       string `json:"type"`
+	Width      int    `json:"width"`
+	Height     int    `json:"height"`
 	Additional struct {
 		MimeType string `json:"mime_type"`
 	} `json:"additional_properties"`
@@ -518,6 +520,8 @@ WHERE posttype = ? AND id > ?`, qTable)
 				URL:        payload.URL,
 				PoolRel:    poolRel,
 				MimeType:   mimeType,
+				Width:      payload.Width,
+				Height:     payload.Height,
 				RmtCreated: NormalizeTimestampUTC(created),
 				RmtMod:     NormalizeTimestampUTC(modified),
 				WPPostID:   wpID,

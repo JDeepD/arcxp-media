@@ -13,7 +13,7 @@ import (
 )
 
 // SchemaVersion identifies the SQLite schema revision persisted in the meta table.
-const SchemaVersion = "2"
+const SchemaVersion = "3"
 
 // Asset download lifecycle statuses.
 const (
@@ -183,6 +183,8 @@ CREATE TABLE IF NOT EXISTS assets (
     error         TEXT,
     mime_type     TEXT,
     file_size     INTEGER,
+    width         INTEGER,
+    height        INTEGER,
     etag          TEXT,
     rmt_created   TEXT,
     rmt_modified  TEXT,
@@ -248,8 +250,54 @@ CREATE TABLE IF NOT EXISTS meta (
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("apply sqlite schema: %w", err)
 	}
+	if err := s.ensureColumns("assets", []struct {
+		name string
+		ddl  string
+	}{
+		{"width", "INTEGER"},
+		{"height", "INTEGER"},
+	}); err != nil {
+		return err
+	}
 	if err := s.SetMeta("schema_version", SchemaVersion); err != nil {
 		return fmt.Errorf("record schema version: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) ensureColumns(table string, cols []struct {
+	name string
+	ddl  string
+}) error {
+	rows, err := s.db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return fmt.Errorf("inspect %s columns: %w", table, err)
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan %s table_info: %w", table, err)
+		}
+		existing[strings.ToLower(name)] = true
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, c := range cols {
+		if existing[strings.ToLower(c.name)] {
+			continue
+		}
+		if _, err := s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, c.name, c.ddl)); err != nil {
+			return fmt.Errorf("add column %s.%s: %w", table, c.name, err)
+		}
 	}
 	return nil
 }
