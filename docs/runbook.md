@@ -40,7 +40,6 @@ WordPress stubs (manifest or MySQL)
 
 ```text
 /root/workspaces/<project>/
-├── bin/arcxp-media               # static Linux amd64 binary (`make linux`)
 ├── .env                          # project defaults (copied from .env.example)
 ├── sites.json                    # optional multisite config (omit for single-site)
 ├── media.db                      # SQLite tracking database (source of truth)
@@ -51,17 +50,16 @@ WordPress stubs (manifest or MySQL)
 └── logs/                         # per-attempt VIP import logs + import.lock
 ```
 
-1. Cross-compile locally and copy the binary:
+1. Install `arcxp-media` directly on the server:
    ```bash
-   make linux
-   scp bin/arcxp-media-linux-amd64 root@vip-migration.rt.gw:/root/workspaces/<project>/bin/arcxp-media
+   curl -fsSL https://raw.githubusercontent.com/JDeepD/arcxp-media/main/install.sh | sh
    ```
-2. Copy `.env.example` to `.env` on the server and set:
+2. Copy `.env.example` to `.env` in your workspace directory and set:
    - `ARCXP_MEDIA_VIP_APP=<app>.production` (or `<app>.preprod`)
    - `ARCXP_MEDIA_IMAGE_CDN=https://cloudfront-us-east-1.images.arcpublishing.com`
    - For multisite: `ARCXP_MEDIA_SITES_FILE=sites.json`
    - If seeding directly from staging MariaDB: `ARCXP_MEDIA_MYSQL_DSN` and `ARCXP_MEDIA_SSH_*`
-3. Verify VIP CLI authentication (`vip whoami`) and site registry (`./bin/arcxp-media sites`).
+3. Verify VIP CLI authentication (`vip whoami`) and site registry (`arcxp-media sites`).
 
 ---
 
@@ -101,9 +99,9 @@ cd /root/workspaces/<project>
 
 **Option A — Manifest NDJSON (works on both staging and WordPress VIP):**
 ```bash
-./bin/arcxp-media seed --manifest stubs.ndjson.gz
+arcxp-media seed --manifest stubs.ndjson.gz
 # Multisite batch example:
-./bin/arcxp-media seed --manifest stubs.ndjson.gz --batch pilot
+arcxp-media seed --manifest stubs.ndjson.gz --batch pilot
 ```
 
 Expected NDJSON line schema:
@@ -118,37 +116,37 @@ Expected NDJSON line schema:
 **Option B — Direct MySQL/MariaDB over SSH tunnel:**
 ```bash
 # Default mode reads WordPress attachment stubs (wp_<id>_posts + _arc_media_stub='1'):
-./bin/arcxp-media seed --from-mysql --tunnel --batch pilot
+arcxp-media seed --from-mysql --tunnel --batch pilot
 
 # Include attachments without _arc_media_stub='1':
-./bin/arcxp-media seed --from-mysql --tunnel --include-non-stubs --site 2
+arcxp-media seed --from-mysql --tunnel --include-non-stubs --site 2
 
 # Pre-stub staging test from wp_arcxp_migration_map_post:
-./bin/arcxp-media seed --from-mysql --tunnel --source-mode map --site 2 --limit 1000
+arcxp-media seed --from-mysql --tunnel --source-mode map --site 2 --limit 1000
 ```
 
 ### Step 2: Download Binaries in Parallel
 
 ```bash
-./bin/arcxp-media download --concurrency 64 --rps 150
+arcxp-media download --concurrency 64 --rps 150
 # Multisite scoped:
-./bin/arcxp-media download --batch pilot --concurrency 64 --rps 150
+arcxp-media download --batch pilot --concurrency 64 --rps 150
 ```
 - Safe to press `Ctrl-C` anytime: in-flight results flush cleanly and remaining `in_progress` rows are requeued to `pending`.
 - Retry transient failures after the main pass finishes:
   ```bash
-  ./bin/arcxp-media download --retry-failed --max-attempts 5 --concurrency 32
+  arcxp-media download --retry-failed --max-attempts 5 --concurrency 32
   ```
 
 ### Step 3: Validate & Pack VIP Zip Chunks
 
 Always run `--dry-run` first to review chunk counts and skipped extensions:
 ```bash
-./bin/arcxp-media pack --batch pilot --size-mb 15360 --dry-run
+arcxp-media pack --batch pilot --size-mb 15360 --dry-run
 ```
 Then pack and export any VIP-rejected files to CSV:
 ```bash
-./bin/arcxp-media pack --batch pilot --size-mb 15360 --jobs 4 --report-skipped logs/skipped-pilot.csv
+arcxp-media pack --batch pilot --size-mb 15360 --jobs 4 --report-skipped logs/skipped-pilot.csv
 ```
 
 Default strict VIP compliance rules (filenames are **never** normalized):
@@ -162,11 +160,11 @@ Default strict VIP compliance rules (filenames are **never** normalized):
 
 Preview commands first:
 ```bash
-./bin/arcxp-media import --app my-app.production --batch pilot --dry-run
+arcxp-media import --app my-app.production --batch pilot --dry-run
 ```
 Run sequential import (deletes each local `.zip` after confirmed exit 0 to reclaim disk):
 ```bash
-./bin/arcxp-media import \
+arcxp-media import \
   --app my-app.production \
   --batch pilot \
   --max-retries 3 \
@@ -179,7 +177,7 @@ If hosting zips over HTTPS instead of passing local paths, add `--url-base https
 ### Step 5: Export Backfill Manifest for WordPress Stub Cleanup
 
 ```bash
-./bin/arcxp-media export-backfill --batch pilot --out logs/backfill-pilot.ndjson.gz
+arcxp-media export-backfill --batch pilot --out logs/backfill-pilot.ndjson.gz
 ```
 Feed this NDJSON.gz into your WP-CLI backfill command to remove `_arc_media_stub` and record `_wp_attachment_metadata['filesize']`.
 
@@ -191,19 +189,19 @@ Repeat safely at any cadence (daily, pre-freeze, cutover):
 
 ```bash
 # 1. Seed new/updated stubs (auto-creates a backup in backups/ first)
-./bin/arcxp-media seed --manifest delta-2026-12-10.ndjson.gz --batch pilot
+arcxp-media seed --manifest delta-2026-12-10.ndjson.gz --batch pilot
 
 # 2. Download ONLY newly pending assets (NEVER pass --force)
-./bin/arcxp-media download --batch pilot --concurrency 64
+arcxp-media download --batch pilot --concurrency 64
 
 # 3. Pack ONLY newly completed, unpacked placements (chunk sequence resumes monotonically)
-./bin/arcxp-media pack --batch pilot --size-mb 15360 --report-skipped logs/skipped-delta.csv
+arcxp-media pack --batch pilot --size-mb 15360 --report-skipped logs/skipped-delta.csv
 
 # 4. Import ONLY newly packed chunks
-./bin/arcxp-media import --app my-app.production --batch pilot --delete-after-import
+arcxp-media import --app my-app.production --batch pilot --delete-after-import
 
 # 5. Export ONLY chunks imported since the previous backfill
-./bin/arcxp-media export-backfill --batch pilot --since 2026-12-10T00:00:00Z --out logs/backfill-delta.ndjson.gz
+arcxp-media export-backfill --batch pilot --since 2026-12-10T00:00:00Z --out logs/backfill-delta.ndjson.gz
 ```
 
 ---
@@ -223,45 +221,45 @@ Repeat safely at any cadence (daily, pre-freeze, cutover):
 
 ### Inspect progress & errors
 ```bash
-./bin/arcxp-media status
-./bin/arcxp-media status --json
+arcxp-media status
+arcxp-media status --json
 
 # Group download failures by HTTP status
-./bin/arcxp-media query "SELECT http_status, COUNT(*) FROM assets WHERE status='failed' GROUP BY http_status ORDER BY COUNT(*) DESC"
+arcxp-media query "SELECT http_status, COUNT(*) FROM assets WHERE status='failed' GROUP BY http_status ORDER BY COUNT(*) DESC"
 
 # Inspect skipped reasons
-./bin/arcxp-media query "SELECT zip_chunk, COUNT(*) FROM placements WHERE zip_chunk LIKE 'SKIPPED:%' GROUP BY zip_chunk ORDER BY COUNT(*) DESC"
+arcxp-media query "SELECT zip_chunk, COUNT(*) FROM placements WHERE zip_chunk LIKE 'SKIPPED:%' GROUP BY zip_chunk ORDER BY COUNT(*) DESC"
 
 # Locate a specific image across sites and chunks
-./bin/arcxp-media query "SELECT p.blog_id, p.site_slug, p.dest_rel, a.status, p.zip_chunk FROM placements p JOIN assets a ON a.remote_id=p.remote_id WHERE p.dest_rel LIKE '%<filename>%'"
+arcxp-media query "SELECT p.blog_id, p.site_slug, p.dest_rel, a.status, p.zip_chunk FROM placements p JOIN assets a ON a.remote_id=p.remote_id WHERE p.dest_rel LIKE '%<filename>%'"
 ```
 
 ### `pack` ran before `download` finished (`SKIPPED:missing-on-disk`)
 ```bash
 # 1. Confirm download has finished and files exist in pool/
-./bin/arcxp-media query "SELECT COUNT(*) FROM placements WHERE zip_chunk='SKIPPED:missing-on-disk'"
+arcxp-media query "SELECT COUNT(*) FROM placements WHERE zip_chunk='SKIPPED:missing-on-disk'"
 
 # 2. Re-queue ONLY missing-on-disk rows (do not clear legitimate VIP rejections)
-./bin/arcxp-media query "UPDATE placements SET zip_chunk=NULL WHERE zip_chunk='SKIPPED:missing-on-disk'"
+arcxp-media query "UPDATE placements SET zip_chunk=NULL WHERE zip_chunk='SKIPPED:missing-on-disk'"
 
 # 3. Re-run pack
-./bin/arcxp-media pack
+arcxp-media pack
 ```
 
 ### Allow a previously skipped extension (e.g. `.jfif` approved by VIP)
 ```bash
-./bin/arcxp-media query "UPDATE placements SET zip_chunk=NULL WHERE zip_chunk='SKIPPED:disallowed-ext:.jfif'"
-./bin/arcxp-media pack --extra-ext jfif
+arcxp-media query "UPDATE placements SET zip_chunk=NULL WHERE zip_chunk='SKIPPED:disallowed-ext:.jfif'"
+arcxp-media pack --extra-ext jfif
 ```
 
 ### Retry a failed VIP import chunk
 ```bash
 # Check error & log path
-./bin/arcxp-media query "SELECT chunk_name, status, attempts, error, vip_log_path FROM chunks WHERE status='failed'"
+arcxp-media query "SELECT chunk_name, status, attempts, error, vip_log_path FROM chunks WHERE status='failed'"
 
 # Re-run failed chunks (or one specific chunk)
-./bin/arcxp-media import --app my-app.production --retry-failed
-./bin/arcxp-media import --app my-app.production --chunk site02_pilot_chunk_0007.zip
+arcxp-media import --app my-app.production --retry-failed
+arcxp-media import --app my-app.production --chunk site02_pilot_chunk_0007.zip
 ```
 
 ### Restore a pre-seed backup

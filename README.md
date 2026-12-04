@@ -19,47 +19,23 @@ Single static Go binary for migrating media from **Arc XP** to **WordPress VIP**
 
 Prebuilt static binaries (`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`) with SHA-256 verification are published automatically to GitHub Releases on every `v*` tag.
 
-### From Private Repo (with GitHub PAT)
-
 ```bash
-export GITHUB_TOKEN="ghp_your_token_with_repo_read"
-curl -fsSL \
-  -H "Authorization: Bearer $GITHUB_TOKEN" \
-  -H "Accept: application/vnd.github.raw" \
-  https://api.github.com/repos/JDeepD/arcxp-media/contents/install.sh | sh
-```
-
-If `gh` CLI is already authenticated on the machine:
-
-```bash
-export GITHUB_TOKEN="$(gh auth token)"
-curl -fsSL \
-  -H "Authorization: Bearer $GITHUB_TOKEN" \
-  -H "Accept: application/vnd.github.raw" \
-  https://api.github.com/repos/JDeepD/arcxp-media/contents/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/JDeepD/arcxp-media/main/install.sh | sh
 ```
 
 ### Pin a Version or Custom Directory
 
 ```bash
-curl -fsSL \
-  -H "Authorization: Bearer $GITHUB_TOKEN" \
-  -H "Accept: application/vnd.github.raw" \
-  https://api.github.com/repos/JDeepD/arcxp-media/contents/install.sh | VERSION=v0.1.0 INSTALL_DIR="$HOME/.local/bin" sh
+curl -fsSL https://raw.githubusercontent.com/JDeepD/arcxp-media/main/install.sh | VERSION=v0.2.0 INSTALL_DIR="$HOME/.local/bin" sh
 ```
-
-> If the repository is made public in the future, no token is needed:
-> ```bash
-> curl -fsSL https://raw.githubusercontent.com/JDeepD/arcxp-media/main/install.sh | sh
-> ```
 
 ### Publishing a New Release
 
 Tagging and pushing a semver tag triggers [.github/workflows/release.yml](.github/workflows/release.yml), which runs `go vet` + `go test -race`, builds all 4 static archives + `checksums.txt`, and publishes a GitHub Release:
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
 ## Build from Source
@@ -81,22 +57,22 @@ make test
 
 ```bash
 # 1. Seed from a WordPress stub manifest (or --from-mysql [--tunnel])
-./bin/arcxp-media seed --manifest stubs.ndjson.gz
+arcxp-media seed --manifest stubs.ndjson.gz
 
 # 2. Download pending assets in parallel into pool/
-./bin/arcxp-media download --concurrency 64 --rps 150
+arcxp-media download --concurrency 64 --rps 150
 
 # 3. Validate & pack VIP-compliant 15 GB store-only zips
-./bin/arcxp-media pack --size-mb 15360 --report-skipped logs/skipped.csv
+arcxp-media pack --size-mb 15360 --report-skipped logs/skipped.csv
 
 # 4. Sequentially import chunks into WordPress VIP
-./bin/arcxp-media import --app my-app.production --delete-after-import
+arcxp-media import --app my-app.production --delete-after-import
 
 # 5. Export imported placements for WP-CLI stub backfill
-./bin/arcxp-media export-backfill --out logs/backfill.ndjson.gz
+arcxp-media export-backfill --out logs/backfill.ndjson.gz
 
 # 6. Check progress
-./bin/arcxp-media status
+arcxp-media status
 ```
 
 ### WordPress Multisite
@@ -105,15 +81,15 @@ Copy `.env.example` to `.env` and set `ARCXP_MEDIA_SITES_FILE` (for example, `ex
 
 ```bash
 # Inspect configured blogs and rollout batches
-./bin/arcxp-media --sites-file examples/sites.mwn.json sites
+arcxp-media --sites-file examples/sites.mwn.json sites
 
 # Run the full pipeline scoped to one rollout batch or site
 export ARCXP_MEDIA_SITES_FILE=examples/sites.mwn.json
-./bin/arcxp-media seed --manifest pilot-stubs.ndjson.gz --batch pilot
-./bin/arcxp-media download --batch pilot --concurrency 64
-./bin/arcxp-media pack --batch pilot --size-mb 15360 --report-skipped logs/skipped-pilot.csv
-./bin/arcxp-media import --app my-app.production --batch pilot --delete-after-import
-./bin/arcxp-media export-backfill --batch pilot --out logs/backfill-pilot.ndjson.gz
+arcxp-media seed --manifest pilot-stubs.ndjson.gz --batch pilot
+arcxp-media download --batch pilot --concurrency 64
+arcxp-media pack --batch pilot --size-mb 15360 --report-skipped logs/skipped-pilot.csv
+arcxp-media import --app my-app.production --batch pilot --delete-after-import
+arcxp-media export-backfill --batch pilot --out logs/backfill-pilot.ndjson.gz
 ```
 
 ## Repository Layout

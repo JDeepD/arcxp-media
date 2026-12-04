@@ -1,22 +1,14 @@
 #!/bin/sh
 set -eu
 
-# Installer for arcxp-media from GitHub Releases (supports private & public repos).
+# Installer for arcxp-media from GitHub Releases.
 #
-# Private repo usage:
-#   export GITHUB_TOKEN="ghp_..."
-#   curl -fsSL \
-#     -H "Authorization: Bearer $GITHUB_TOKEN" \
-#     -H "Accept: application/vnd.github.raw" \
-#     https://api.github.com/repos/JDeepD/arcxp-media/contents/install.sh | sh
-#
-# Public repo usage (if made public):
+# Usage:
 #   curl -fsSL https://raw.githubusercontent.com/JDeepD/arcxp-media/main/install.sh | sh
 #
 # Options (env vars or flags):
-#   VERSION=v0.1.0        (or --version v0.1.0; default: latest)
+#   VERSION=v0.2.0        (or --version v0.2.0; default: latest)
 #   INSTALL_DIR=/path     (or --dir /path; default: /usr/local/bin or ~/.local/bin)
-#   GITHUB_TOKEN / GH_TOKEN (auto-detected from `gh auth token` if gh CLI is logged in)
 
 REPO="${ARCXP_MEDIA_REPO:-JDeepD/arcxp-media}"
 BINARY="arcxp-media"
@@ -33,7 +25,7 @@ Usage:
 Environment variables:
   VERSION           Release tag to install (default: latest)
   INSTALL_DIR       Destination directory (default: /usr/local/bin or ~/.local/bin)
-  GITHUB_TOKEN      GitHub token (required for private repos; falls back to GH_TOKEN or \`gh auth token\`)
+  GITHUB_TOKEN      Optional GitHub token to raise API rate limits (falls back to GH_TOKEN)
   ARCXP_MEDIA_REPO  Override GitHub repo (default: ${REPO})
 EOF
 }
@@ -144,10 +136,8 @@ fi
 
 if [ "$HTTP_CODE" != "200" ]; then
 	echo "Error: failed to fetch release metadata from ${RELEASE_API} (HTTP ${HTTP_CODE})" >&2
-	if [ "$HTTP_CODE" = "404" ] && [ -z "$TOKEN" ]; then
-		echo "Hint: ${REPO} is a private repo. Export GITHUB_TOKEN (or log in with \`gh auth login\`) and retry." >&2
-	elif [ "$HTTP_CODE" = "404" ]; then
-		echo "Hint: verify that release '${VERSION}' exists and your token has read access to ${REPO}." >&2
+	if [ "$HTTP_CODE" = "404" ]; then
+		echo "Hint: verify that release '${VERSION}' exists in ${REPO}." >&2
 	fi
 	exit 1
 fi
