@@ -62,6 +62,9 @@ arcxp-media seed --manifest stubs.ndjson.gz
 # 2. Download pending assets in parallel into pool/
 arcxp-media download --concurrency 64 --rps 150
 
+# 2b. Verify pool integrity (fast random sample or full pool; modes: stat, hash, decode)
+arcxp-media verify --mode hash --sample 5000 --report logs/verify-issues.csv
+
 # 3. Validate & pack VIP-compliant 15 GB store-only zips
 arcxp-media pack --size-mb 15360 --report-skipped logs/skipped.csv
 
@@ -97,12 +100,13 @@ arcxp-media export-backfill --batch pilot --out logs/backfill-pilot.ndjson.gz
 ```text
 arcxp-media/
 ├── main.go
-├── cmd/                       # Cobra subcommands (seed, download, pack, import, export-backfill, status, query, sites)
+├── cmd/                       # Cobra subcommands (seed, download, verify, pack, import, export-backfill, status, query, sites)
 ├── internal/
 │   ├── config/                # ARCXP_MEDIA_* env loading & single-site/multisite registry
 │   ├── store/                 # Pure-Go SQLite 3-table schema, WAL, backups, batch queries
 │   ├── source/                # NDJSON[.gz] manifest reader + SSH-tunneled MySQL stubs/map reader
 │   ├── downloader/            # HTTP/2 parallel worker pool, rate limiters, adaptive Retry-After backoff
+│   ├── verifier/              # Pool integrity verifier (stat, MD5/ETag hash, native pixel decode, safe requeue)
 │   ├── packer/                # VIP rule validator, store-only streaming zip packer, skipped CSV exporter
 │   └── importer/              # flock-guarded sequential `vip import media` runner
 ├── examples/
