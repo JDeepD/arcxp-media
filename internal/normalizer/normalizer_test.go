@@ -663,3 +663,91 @@ func TestNormalizerHEICExternalTool(t *testing.T) {
 		}
 	}
 }
+
+func TestListNormalizeCandidatesCoveringIndexAndPagination(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Seed mixed uppercase VIP-allowed extensions + failed non-VIP rows interleaved with completed non-VIP rows.
+	items := []store.SeedItem{
+		{RemoteID: "U1", URL: "https://cdn.example/org/A1.JPG", PoolRel: "org/A1.JPG"},
+		{RemoteID: "U2", URL: "https://cdn.example/org/A2.PNG", PoolRel: "org/A2.PNG"},
+		{RemoteID: "U3", URL: "https://cdn.example/org/A3.MP4", PoolRel: "org/A3.MP4"},
+		{RemoteID: "F1", URL: "https://cdn.example/org/B1.jfif", PoolRel: "org/B1.jfif"},
+		{RemoteID: "F2", URL: "https://cdn.example/org/B2.jfif", PoolRel: "org/B2.jfif"},
+		{RemoteID: "C1", URL: "https://cdn.example/org/B3.jfif", PoolRel: "org/B3.jfif"},
+		{RemoteID: "F3", URL: "https://cdn.example/org/B4.tif", PoolRel: "org/B4.tif"},
+		{RemoteID: "C2", URL: "https://cdn.example/org/B5.tif", PoolRel: "org/B5.tif"},
+	}
+	if _, err := st.UpsertSeedBatch(items); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ApplyDownloadResults([]store.DownloadResult{
+		{RemoteID: "U1", Status: store.AssetCompleted, FileSize: 10},
+		{RemoteID: "U2", Status: store.AssetCompleted, FileSize: 10},
+		{RemoteID: "U3", Status: store.AssetCompleted, FileSize: 10},
+		{RemoteID: "F1", Status: store.AssetFailed, ErrMsg: "403"},
+		{RemoteID: "F2", Status: store.AssetFailed, ErrMsg: "403"},
+		{RemoteID: "C1", Status: store.AssetCompleted, FileSize: 10},
+		{RemoteID: "F3", Status: store.AssetFailed, ErrMsg: "403"},
+		{RemoteID: "C2", Status: store.AssetCompleted, FileSize: 10},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify EXPLAIN QUERY PLAN uses COVERING INDEX idx_assets_pool_rel (no full table scan).
+	rows, err := st.DB().Query(`
+EXPLAIN QUERY PLAN
+SELECT rowid, pool_rel
+FROM assets INDEXED BY idx_assets_pool_rel
+WHERE pool_rel >= 'org/B1.jfif'
+  AND (pool_rel > 'org/B1.jfif' OR (pool_rel = 'org/B1.jfif' AND rowid > 1))
+  AND pool_rel NOT LIKE '%.jpg'
+ORDER BY pool_rel ASC, rowid ASC
+LIMIT 2
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var planLines []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		planLines = append(planLines, detail)
+	}
+	_ = rows.Close()
+	plan := strings.Join(planLines, " | ")
+	if !strings.Contains(plan, "COVERING INDEX idx_assets_pool_rel") {
+		t.Fatalf("expected COVERING INDEX idx_assets_pool_rel in plan, got: %s", plan)
+	}
+
+	// Paginate with tiny batchSize=2: first batch hits only failed rows (F1, F2),
+	// returning 0 completed assets with hasMore=true, and must keep advancing to C1 & C2.
+	_, keepList := BuildKeepExts(packer.DefaultAllowExt, DefaultPassthroughExt)
+	var cursor store.NormalizeCursor
+	var gotIDs []string
+	for {
+		batch, next, hasMore, err := st.ListNormalizeCandidates(context.Background(), nil, "", keepList, cursor, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cursor = next
+		for _, a := range batch {
+			gotIDs = append(gotIDs, a.RemoteID)
+		}
+		if !hasMore {
+			break
+		}
+	}
+	if strings.Join(gotIDs, ",") != "C1,C2" {
+		t.Fatalf("expected C1,C2 (skipping uppercase VIP exts and failed rows across pages), got %v", gotIDs)
+	}
+}

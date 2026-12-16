@@ -318,34 +318,26 @@ func (n *Normalizer) Run(ctx context.Context) (Stats, error) {
 }
 
 func (n *Normalizer) produce(ctx context.Context, jobsCh chan<- store.NormalizeAsset) error {
-	var cursor store.ClaimCursor
+	var cursor store.NormalizeCursor
 	var dispatched int
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		fetchLimit := n.opts.BatchSize
-		if n.opts.Limit > 0 {
-			rem := n.opts.Limit - dispatched
-			if rem <= 0 {
-				return nil
-			}
-			if fetchLimit > rem {
-				fetchLimit = rem
-			}
+		if n.opts.Limit > 0 && dispatched >= n.opts.Limit {
+			return nil
 		}
 
-		batch, err := n.st.ListNormalizeCandidates(ctx, n.opts.BlogIDs, n.opts.SourceType, n.keepExtList, cursor, fetchLimit)
+		batch, nextCursor, hasMore, err := n.st.ListNormalizeCandidates(ctx, n.opts.BlogIDs, n.opts.SourceType, n.keepExtList, cursor, n.opts.BatchSize)
 		if err != nil {
 			return err
 		}
-		if len(batch) == 0 {
-			return nil
-		}
-		last := batch[len(batch)-1]
-		cursor = store.ClaimCursor{CreatedAt: last.CreatedAt, RemoteID: last.RemoteID}
+		cursor = nextCursor
 
 		for _, a := range batch {
+			if n.opts.Limit > 0 && dispatched >= n.opts.Limit {
+				return nil
+			}
 			select {
 			case jobsCh <- a:
 				dispatched++
@@ -353,7 +345,7 @@ func (n *Normalizer) produce(ctx context.Context, jobsCh chan<- store.NormalizeA
 				return ctx.Err()
 			}
 		}
-		if len(batch) < fetchLimit {
+		if !hasMore {
 			return nil
 		}
 	}

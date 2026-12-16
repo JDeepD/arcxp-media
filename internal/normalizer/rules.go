@@ -40,11 +40,25 @@ func BuildKeepExts(allowExtCSV, passthroughExtCSV string) (map[string]bool, []st
 	addCSV(allowExtCSV)
 	addCSV(passthroughExtCSV)
 
+	// Order most-common extensions first so SQLite's NOT LIKE predicates short-circuit
+	// ~99% of rows within the first 1-3 checks during the covering index scan.
+	preferredOrder := []string{"jpg", "jpeg", "png", "gif", "webp", "mp4", "jpe", "ico", "avif"}
+	added := make(map[string]bool, len(keep))
 	list := make([]string, 0, len(keep))
-	for ext := range keep {
-		list = append(list, ext)
+	for _, ext := range preferredOrder {
+		if keep[ext] {
+			list = append(list, ext)
+			added[ext] = true
+		}
 	}
-	sort.Strings(list)
+	var rest []string
+	for ext := range keep {
+		if !added[ext] {
+			rest = append(rest, ext)
+		}
+	}
+	sort.Strings(rest)
+	list = append(list, rest...)
 	return keep, list
 }
 

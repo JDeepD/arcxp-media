@@ -43,77 +43,157 @@ type ApplyRewriteOutcome struct {
 	PlacementsUpdated int64
 }
 
+// NormalizeCursor tracks keyset pagination position inside idx_assets_pool_rel.
+type NormalizeCursor struct {
+	PoolRel string
+	RowID   int64
+	Valid   bool
+}
+
 // ListNormalizeCandidates returns completed assets whose pool_rel extension is not in
-// keepExts, ordered by (created_at, remote_id) via keyset pagination.
+// keepExts using a two-step covering-index scan:
+//  1. Scans ONLY idx_assets_pool_rel (COVERING INDEX, never touching the main assets
+//     table for the 99.9%+ already-compliant .jpg/.jpeg/.png/.gif/.webp/.mp4 rows).
+//  2. Fetches full rows by direct rowid PK lookup ONLY for the matched non-VIP rows,
+//     then filters by status='completed', optional sourceType, and optional blogIDs.
+//
+// Returns (matchedAssets, nextCursor, hasMore, err). Callers should continue while
+// hasMore is true even if len(matchedAssets) < limit (some index hits may be failed/pending).
 func (s *Store) ListNormalizeCandidates(
 	ctx context.Context,
 	blogIDs []int,
 	sourceType string,
 	keepExts []string,
-	cursor ClaimCursor,
+	cursor NormalizeCursor,
 	limit int,
-) ([]NormalizeAsset, error) {
+) ([]NormalizeAsset, NormalizeCursor, bool, error) {
 	if limit <= 0 {
 		limit = 1000
 	}
 
-	where := []string{`a.status = 'completed'`}
-	var args []any
-
-	if sourceType != "" {
-		where = append(where, `a.source_type = ?`)
-		args = append(args, sourceType)
+	// Step 1: covering index scan over idx_assets_pool_rel.
+	var idxWhere []string
+	var idxArgs []any
+	if cursor.Valid {
+		// pool_rel >= ? enables O(log N) B-tree seek in idx_assets_pool_rel while the
+		// compound tie-breaker handles duplicate pool_rel values deterministically.
+		idxWhere = append(idxWhere, `pool_rel >= ?`, `(pool_rel > ? OR (pool_rel = ? AND rowid > ?))`)
+		idxArgs = append(idxArgs, cursor.PoolRel, cursor.PoolRel, cursor.PoolRel, cursor.RowID)
 	}
-	if cursor.CreatedAt != "" || cursor.RemoteID != "" {
-		where = append(where, `(a.created_at, a.remote_id) > (?, ?)`)
-		args = append(args, cursor.CreatedAt, cursor.RemoteID)
-	}
-	if len(blogIDs) > 0 {
-		where = append(where, fmt.Sprintf(
-			`EXISTS (SELECT 1 FROM placements p WHERE p.remote_id = a.remote_id AND p.blog_id IN (%s))`,
-			placeholders(len(blogIDs)),
-		))
-		args = append(args, intArgs(blogIDs)...)
-	}
-
-	// Push pure alphanumeric keep-extensions into SQL so scanning millions of rows
-	// avoids allocating Go structs for already-compliant .jpg/.png/.gif/.webp assets.
+	// SQLite LIKE is ASCII case-insensitive by default, avoiding per-row LOWER() allocations.
 	for _, ext := range keepExts {
 		if isASCIIAlnum(ext) {
-			where = append(where, `LOWER(a.pool_rel) NOT LIKE ?`)
-			args = append(args, "%."+strings.ToLower(ext))
+			idxWhere = append(idxWhere, `pool_rel NOT LIKE ?`)
+			idxArgs = append(idxArgs, "%."+strings.ToLower(ext))
 		}
 	}
 
-	q := fmt.Sprintf(`
+	idxQ := `SELECT rowid, pool_rel FROM assets INDEXED BY idx_assets_pool_rel`
+	if len(idxWhere) > 0 {
+		idxQ += ` WHERE ` + strings.Join(idxWhere, " AND ")
+	}
+	idxQ += ` ORDER BY pool_rel ASC, rowid ASC LIMIT ?`
+	idxArgs = append(idxArgs, limit)
+
+	rows, err := s.db.QueryContext(ctx, idxQ, idxArgs...)
+	if err != nil {
+		return nil, cursor, false, fmt.Errorf("scan normalize candidate index: %w", err)
+	}
+
+	type idxHit struct {
+		rowID   int64
+		poolRel string
+	}
+	hits := make([]idxHit, 0, min(limit, 512))
+	for rows.Next() {
+		var h idxHit
+		if err := rows.Scan(&h.rowID, &h.poolRel); err != nil {
+			rows.Close()
+			return nil, cursor, false, err
+		}
+		hits = append(hits, h)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, cursor, false, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, cursor, false, err
+	}
+	if len(hits) == 0 {
+		return nil, cursor, false, nil
+	}
+
+	last := hits[len(hits)-1]
+	nextCursor := NormalizeCursor{
+		PoolRel: last.poolRel,
+		RowID:   last.rowID,
+		Valid:   true,
+	}
+	hasMore := len(hits) == limit
+
+	// Step 2: fetch full rows by direct rowid PK lookup in chunks of 500.
+	const rowidChunk = 500
+	out := make([]NormalizeAsset, 0, len(hits))
+	for start := 0; start < len(hits); start += rowidChunk {
+		end := start + rowidChunk
+		if end > len(hits) {
+			end = len(hits)
+		}
+		chunk := hits[start:end]
+
+		where := []string{
+			fmt.Sprintf(`a.rowid IN (%s)`, placeholders(len(chunk))),
+			`a.status = 'completed'`,
+		}
+		args := make([]any, 0, len(chunk)+len(blogIDs)+1)
+		for _, h := range chunk {
+			args = append(args, h.rowID)
+		}
+		if sourceType != "" {
+			where = append(where, `a.source_type = ?`)
+			args = append(args, sourceType)
+		}
+		if len(blogIDs) > 0 {
+			where = append(where, fmt.Sprintf(
+				`EXISTS (SELECT 1 FROM placements p WHERE p.remote_id = a.remote_id AND p.blog_id IN (%s))`,
+				placeholders(len(blogIDs)),
+			))
+			args = append(args, intArgs(blogIDs)...)
+		}
+
+		q := fmt.Sprintf(`
 SELECT a.remote_id, a.source_type, a.pool_rel, COALESCE(a.mime_type, ''),
        COALESCE(a.etag, ''), COALESCE(a.file_size, 0),
        COALESCE(a.width, 0), COALESCE(a.height, 0), a.created_at
 FROM assets a
 WHERE %s
-ORDER BY a.created_at ASC, a.remote_id ASC
-LIMIT ?
+ORDER BY a.pool_rel ASC, a.rowid ASC
 `, strings.Join(where, " AND "))
-	args = append(args, limit)
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, fmt.Errorf("list normalize candidates: %w", err)
-	}
-	defer rows.Close()
-
-	out := make([]NormalizeAsset, 0, min(limit, 512))
-	for rows.Next() {
-		var a NormalizeAsset
-		if err := rows.Scan(
-			&a.RemoteID, &a.SourceType, &a.PoolRel, &a.MimeType,
-			&a.ETag, &a.FileSize, &a.Width, &a.Height, &a.CreatedAt,
-		); err != nil {
-			return nil, err
+		dRows, err := s.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, nextCursor, false, fmt.Errorf("fetch normalize candidates: %w", err)
 		}
-		out = append(out, a)
+		for dRows.Next() {
+			var a NormalizeAsset
+			if err := dRows.Scan(
+				&a.RemoteID, &a.SourceType, &a.PoolRel, &a.MimeType,
+				&a.ETag, &a.FileSize, &a.Width, &a.Height, &a.CreatedAt,
+			); err != nil {
+				dRows.Close()
+				return nil, nextCursor, false, err
+			}
+			out = append(out, a)
+		}
+		if err := dRows.Close(); err != nil {
+			return nil, nextCursor, false, err
+		}
+		if err := dRows.Err(); err != nil {
+			return nil, nextCursor, false, err
+		}
 	}
-	return out, rows.Err()
+
+	return out, nextCursor, hasMore, nil
 }
 
 // CheckRewriteEligibility performs a read-only pre-flight check for packed placements,

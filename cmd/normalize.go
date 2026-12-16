@@ -69,6 +69,7 @@ under both download and pack locks with an automatic pre-normalize DB backup.`,
 			defer st.Close()
 
 			if !dryRun && !noBackup {
+				fmt.Fprintln(cmd.ErrOrStderr(), "[normalize] creating pre-normalize DB backup (pass --no-backup to skip)...")
 				if bkPath, err := st.Backup(cfg.BackupsDir, "pre-normalize"); err != nil {
 					return err
 				} else if bkPath != "" {
