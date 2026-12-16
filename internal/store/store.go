@@ -13,7 +13,7 @@ import (
 )
 
 // SchemaVersion identifies the SQLite schema revision persisted in the meta table.
-const SchemaVersion = "3"
+const SchemaVersion = "4"
 
 // Asset download lifecycle statuses.
 const (
@@ -241,6 +241,24 @@ CREATE TABLE IF NOT EXISTS chunks (
 
 CREATE INDEX IF NOT EXISTS idx_chunks_blog_status ON chunks(blog_id, status);
 CREATE INDEX IF NOT EXISTS idx_chunks_status      ON chunks(status);
+
+CREATE TABLE IF NOT EXISTS asset_rewrites (
+    remote_id     TEXT    PRIMARY KEY REFERENCES assets(remote_id),
+    old_pool_rel  TEXT    NOT NULL,
+    new_pool_rel  TEXT    NOT NULL,
+    action        TEXT    NOT NULL,
+    old_mime      TEXT,
+    new_mime      TEXT    NOT NULL,
+    old_size      INTEGER,
+    new_size      INTEGER NOT NULL,
+    old_etag      TEXT,
+    width         INTEGER,
+    height        INTEGER,
+    normalized_at TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_asset_rewrites_action       ON asset_rewrites(action);
+CREATE INDEX IF NOT EXISTS idx_asset_rewrites_old_pool_rel ON asset_rewrites(old_pool_rel);
 
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,

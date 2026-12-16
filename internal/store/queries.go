@@ -106,8 +106,20 @@ ON CONFLICT(blog_id, remote_id) DO UPDATE SET
 	}
 	defer checkPlaceStmt.Close()
 
+	checkRewriteStmt, err := tx.Prepare(`SELECT old_pool_rel, new_pool_rel FROM asset_rewrites WHERE remote_id = ?`)
+	if err != nil {
+		return stats, err
+	}
+	defer checkRewriteStmt.Close()
+
 	now := nowUTC()
 	seenAssets := make(map[string]bool, len(items))
+	type rewritePair struct {
+		oldRel string
+		newRel string
+		found  bool
+	}
+	rewriteCache := make(map[string]rewritePair)
 
 	for _, it := range items {
 		srcType := it.SourceType
@@ -135,6 +147,17 @@ ON CONFLICT(blog_id, remote_id) DO UPDATE SET
 
 		if it.BlogID > 0 && it.DestRel != "" {
 			stats.PlacementsSeen++
+			destRel := it.DestRel
+			rp, cached := rewriteCache[it.RemoteID]
+			if !cached {
+				if err := checkRewriteStmt.QueryRow(it.RemoteID).Scan(&rp.oldRel, &rp.newRel); err == nil {
+					rp.found = true
+				}
+				rewriteCache[it.RemoteID] = rp
+			}
+			if rp.found {
+				destRel = RewriteDestRelWithPool(destRel, rp.oldRel, rp.newRel)
+			}
 			var dummy int
 			existed := checkPlaceStmt.QueryRow(it.BlogID, it.RemoteID).Scan(&dummy) == nil
 			var wpPost any
@@ -142,7 +165,7 @@ ON CONFLICT(blog_id, remote_id) DO UPDATE SET
 				wpPost = it.WPPostID
 			}
 			if _, err := placeStmt.Exec(
-				it.RemoteID, it.BlogID, it.SiteSlug, wpPost, it.DestRel, now, now,
+				it.RemoteID, it.BlogID, it.SiteSlug, wpPost, destRel, now, now,
 			); err != nil {
 				return stats, fmt.Errorf("upsert placement blog=%d remote=%s: %w", it.BlogID, it.RemoteID, err)
 			}
@@ -922,6 +945,7 @@ type StatusSummary struct {
 	UniqueAssetsInProg    int64        `json:"unique_assets_in_progress"`
 	UniqueAssetsCompleted int64        `json:"unique_assets_completed"`
 	UniqueAssetsFailed    int64        `json:"unique_assets_failed"`
+	UniqueAssetsRewritten int64        `json:"unique_assets_rewritten,omitempty"`
 	PoolBytes             int64        `json:"pool_bytes"`
 	Sites                 []SiteStatus `json:"sites"`
 	SkippedReasons        []SkipCount  `json:"skipped_reasons"`
@@ -955,6 +979,16 @@ FROM assets a`
 		&sum.PoolBytes,
 	); err != nil {
 		return sum, fmt.Errorf("query asset summary: %w", err)
+	}
+
+	rwQ := `SELECT COUNT(*) FROM asset_rewrites r`
+	var rwArgs []any
+	if len(blogIDs) > 0 {
+		rwQ += fmt.Sprintf(` WHERE EXISTS (SELECT 1 FROM placements p WHERE p.remote_id = r.remote_id AND p.blog_id IN (%s))`, placeholders(len(blogIDs)))
+		rwArgs = append(rwArgs, intArgs(blogIDs)...)
+	}
+	if err := s.db.QueryRow(rwQ, rwArgs...).Scan(&sum.UniqueAssetsRewritten); err != nil {
+		return sum, fmt.Errorf("query rewrite summary: %w", err)
 	}
 
 	// Per-site placement breakdown.

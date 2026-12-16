@@ -1,13 +1,18 @@
 package cmd
 
 import (
+	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"crypto/md5"
+	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
 	"image"
 	"image/color"
 	"image/jpeg"
+	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +20,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/image/tiff"
 )
 
 func TestCLIEndToEndPipeline(t *testing.T) {
@@ -204,5 +211,196 @@ func TestCLIVerifyAndSelfHeal(t *testing.T) {
 	// 6. --seed without --sample is rejected cleanly.
 	if out, errOut, err := runStdout("verify", "--seed", "42"); err == nil {
 		t.Fatalf("expected error for --seed without --sample, stdout=%s stderr=%s", out, errOut)
+	}
+}
+
+func TestCLINormalizeExportRewritesAndPack(t *testing.T) {
+	dir := t.TempDir()
+	binPath := filepath.Join(dir, "arcxp-media-test")
+
+	build := exec.Command("go", "build", "-o", binPath, "..")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build CLI: %v\n%s", err, out)
+	}
+
+	img := image.NewRGBA(image.Rect(0, 0, 24, 16))
+	img.Set(2, 2, color.RGBA{R: 180, G: 60, B: 40, A: 255})
+	var jpgBuf, pngBuf, tifBuf bytes.Buffer
+	_ = jpeg.Encode(&jpgBuf, img, &jpeg.Options{Quality: 85})
+	_ = png.Encode(&pngBuf, img)
+	_ = tiff.Encode(&tifBuf, img, nil)
+
+	jpgBytes := jpgBuf.Bytes()
+	pngBytes := pngBuf.Bytes()
+	tifBytes := tifBuf.Bytes()
+	mp4Bytes := []byte{0, 0, 0, 20, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0, 0, 0, 0, 'm', 'p', '4', '1'}
+
+	md5ETag := func(b []byte) string {
+		s := md5.Sum(b)
+		return `"` + hex.EncodeToString(s[:]) + `"`
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/org/N_JFIF.jfif":
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.Header().Set("ETag", md5ETag(jpgBytes))
+			_, _ = w.Write(jpgBytes)
+		case "/org/N_TIF.tif":
+			w.Header().Set("Content-Type", "image/tiff")
+			w.Header().Set("ETag", md5ETag(tifBytes))
+			_, _ = w.Write(tifBytes)
+		case "/org/N_PNG.png":
+			w.Header().Set("Content-Type", "image/png")
+			w.Header().Set("ETag", md5ETag(pngBytes))
+			_, _ = w.Write(pngBytes)
+		case "/org/N_VID.mp4":
+			w.Header().Set("Content-Type", "video/mp4")
+			w.Header().Set("ETag", md5ETag(mp4Bytes))
+			_, _ = w.Write(mp4Bytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	workDir := filepath.Join(dir, "work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(workDir, "stubs.ndjson")
+	lines := strings.Join([]string{
+		// Pre-normalized stub carrying original_file (parallel migration convention)
+		`{"remote_id":"N_JFIF","blog_id":1,"site_slug":"main","wp_post_id":1,"attached_file":"org/N_JFIF.jpg","original_file":"org/N_JFIF.jfif"}`,
+		// Legacy stub with raw .tif extension
+		`{"remote_id":"N_TIF","blog_id":1,"site_slug":"main","wp_post_id":2,"attached_file":"org/N_TIF.tif"}`,
+		// Normal VIP-allowed PNG and MP4 video
+		`{"remote_id":"N_PNG","blog_id":1,"site_slug":"main","wp_post_id":3,"attached_file":"org/N_PNG.png"}`,
+		`{"remote_id":"N_VID","blog_id":1,"site_slug":"main","wp_post_id":4,"attached_file":"org/N_VID.mp4"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(manifestPath, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(args ...string) (string, string, error) {
+		c := exec.Command(binPath, args...)
+		c.Dir = workDir
+		var outBuf, errBuf bytes.Buffer
+		c.Stdout = &outBuf
+		c.Stderr = &errBuf
+		err := c.Run()
+		return outBuf.String(), errBuf.String(), err
+	}
+
+	if out, errOut, err := run("seed", "--manifest", manifestPath, "--cdn-base", srv.URL); err != nil {
+		t.Fatalf("seed failed: %v\n%s\n%s", err, out, errOut)
+	}
+	if out, errOut, err := run("download", "--concurrency", "2"); err != nil {
+		t.Fatalf("download failed: %v\n%s\n%s", err, out, errOut)
+	}
+
+	// Dry-run normalize.
+	out, errOut, err := run("normalize", "--dry-run", "--json", "--heic-tool", "none")
+	if err != nil {
+		t.Fatalf("normalize --dry-run failed: %v\nstdout=%s\nstderr=%s", err, out, errOut)
+	}
+	var drySum struct {
+		DryRun     bool  `json:"dry_run"`
+		Renamed    int64 `json:"renamed"`
+		Transcoded int64 `json:"transcoded"`
+	}
+	if err := json.Unmarshal([]byte(out), &drySum); err != nil {
+		t.Fatalf("parse dry-run json: %v\n%s", err, out)
+	}
+	if !drySum.DryRun || drySum.Renamed != 1 || drySum.Transcoded != 1 {
+		t.Fatalf("unexpected dry-run summary: %+v", drySum)
+	}
+
+	// Real normalize with quarantine dir + report.
+	quarantineDir := filepath.Join(workDir, "pool-originals")
+	out, errOut, err = run("normalize", "--quarantine-dir", quarantineDir, "--heic-tool", "none", "--json")
+	if err != nil {
+		t.Fatalf("normalize failed: %v\nstdout=%s\nstderr=%s", err, out, errOut)
+	}
+	var applySum struct {
+		Renamed    int64 `json:"renamed"`
+		Transcoded int64 `json:"transcoded"`
+		Errors     int64 `json:"errors"`
+	}
+	if err := json.Unmarshal([]byte(out), &applySum); err != nil {
+		t.Fatalf("parse apply json: %v\n%s", err, out)
+	}
+	if applySum.Renamed != 1 || applySum.Transcoded != 1 || applySum.Errors != 0 {
+		t.Fatalf("unexpected apply summary: %+v", applySum)
+	}
+
+	// Export rewrites to NDJSON.gz and CSV.
+	ndjsonPath := filepath.Join(workDir, "logs", "rewrites.ndjson.gz")
+	if out, errOut, err := run("export-rewrites", "--out", ndjsonPath); err != nil {
+		t.Fatalf("export-rewrites ndjson.gz failed: %v\n%s\n%s", err, out, errOut)
+	}
+	gzf, err := os.Open(ndjsonPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gzr, err := gzip.NewReader(gzf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawNDJSON, err := io.ReadAll(gzr)
+	_ = gzr.Close()
+	_ = gzf.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ndLines := strings.Split(strings.TrimSpace(string(rawNDJSON)), "\n")
+	if len(ndLines) != 2 {
+		t.Fatalf("expected 2 NDJSON rewrite rows, got %d: %s", len(ndLines), string(rawNDJSON))
+	}
+
+	csvPath := filepath.Join(workDir, "logs", "rewrites.csv")
+	if out, errOut, err := run("export-rewrites", "--out", csvPath); err != nil {
+		t.Fatalf("export-rewrites csv failed: %v\n%s\n%s", err, out, errOut)
+	}
+	cf, err := os.Open(csvPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csvRows, err := csv.NewReader(cf).ReadAll()
+	_ = cf.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(csvRows) != 3 {
+		t.Fatalf("expected header + 2 CSV rewrite rows, got %d", len(csvRows))
+	}
+
+	// Verify --mode decode passes with 0 issues after normalize.
+	if out, errOut, err := run("verify", "--mode", "decode", "--fail-on-issues"); err != nil {
+		t.Fatalf("post-normalize verify failed: %v\n%s\n%s", err, out, errOut)
+	}
+
+	// Pack with --extra-ext mp4 packs all 4 files with 0 skips and .jpg entries for JFIF & TIF.
+	if out, errOut, err := run("pack", "--size-mb", "10", "--extra-ext", "mp4"); err != nil {
+		t.Fatalf("pack failed: %v\n%s\n%s", err, out, errOut)
+	}
+	zr, err := zip.OpenReader(filepath.Join(workDir, "output_zips", "chunk_0001.zip"))
+	if err != nil {
+		t.Fatalf("open packed zip: %v", err)
+	}
+	defer zr.Close()
+	gotEntries := make(map[string]bool)
+	for _, f := range zr.File {
+		gotEntries[f.Name] = true
+	}
+	for _, want := range []string{
+		"uploads/org/N_JFIF.jpg",
+		"uploads/org/N_TIF.jpg",
+		"uploads/org/N_PNG.png",
+		"uploads/org/N_VID.mp4",
+	} {
+		if !gotEntries[want] {
+			t.Fatalf("missing expected zip entry %q in %+v", want, gotEntries)
+		}
 	}
 }

@@ -26,7 +26,7 @@ var rootCmd = &cobra.Command{
 into WordPress VIP from a single SQLite source of truth (media.db).
 
 Pipeline:
-  seed  ->  download  ->  verify  ->  pack  ->  import  ->  export-backfill`,
+  seed  ->  download  ->  verify  ->  normalize  ->  pack  ->  import  ->  export-backfill`,
 	SilenceUsage: true,
 	Version:      Version,
 }

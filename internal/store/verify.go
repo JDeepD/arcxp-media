@@ -402,6 +402,45 @@ WHERE remote_id = ? AND status = 'completed'
 	}
 	defer updStmt.Close()
 
+	// If an asset was previously normalized (renamed or transcoded), revert
+	// pool_rel / mime_type / etag / file_size to its raw Arc source attributes
+	// and delete its asset_rewrites row so re-download fetches the original Arc
+	// bytes into old_pool_rel and normalize can re-run cleanly afterwards.
+	getRewriteStmt, err := tx.Prepare(`
+SELECT old_pool_rel, COALESCE(old_mime, ''), COALESCE(old_etag, ''), COALESCE(old_size, 0)
+FROM asset_rewrites
+WHERE remote_id = ?
+`)
+	if err != nil {
+		return nil, err
+	}
+	defer getRewriteStmt.Close()
+
+	updRewrittenStmt, err := tx.Prepare(`
+UPDATE assets
+SET status = 'pending',
+    pool_rel = ?,
+    mime_type = COALESCE(NULLIF(?, ''), mime_type),
+    etag = COALESCE(NULLIF(?, ''), etag),
+    file_size = CASE WHEN ? > 0 THEN ? ELSE file_size END,
+    attempts = 0,
+    http_status = NULL,
+    error = ?,
+    downloaded_at = NULL,
+    updated_at = ?
+WHERE remote_id = ? AND status = 'completed'
+`)
+	if err != nil {
+		return nil, err
+	}
+	defer updRewrittenStmt.Close()
+
+	delRewriteStmt, err := tx.Prepare(`DELETE FROM asset_rewrites WHERE remote_id = ?`)
+	if err != nil {
+		return nil, err
+	}
+	defer delRewriteStmt.Close()
+
 	now := nowUTC()
 	outcomes := make([]RequeueOutcome, len(items))
 	for i, it := range items {
@@ -431,11 +470,30 @@ WHERE remote_id = ? AND status = 'completed'
 		if errMsg != "" && !strings.HasPrefix(errMsg, "verify:") {
 			errMsg = "verify: " + errMsg
 		}
-		res, err := updStmt.Exec(nullIfEmpty(errMsg), now, it.RemoteID)
-		if err != nil {
-			return nil, fmt.Errorf("requeue corrupt asset %s: %w", it.RemoteID, err)
+
+		var oldPoolRel, oldMime, oldETag string
+		var oldSize int64
+		hasRewrite := getRewriteStmt.QueryRow(it.RemoteID).Scan(&oldPoolRel, &oldMime, &oldETag, &oldSize) == nil
+
+		var n int64
+		if hasRewrite && oldPoolRel != "" {
+			res, err := updRewrittenStmt.Exec(oldPoolRel, oldMime, oldETag, oldSize, oldSize, nullIfEmpty(errMsg), now, it.RemoteID)
+			if err != nil {
+				return nil, fmt.Errorf("requeue rewritten asset %s: %w", it.RemoteID, err)
+			}
+			n, _ = res.RowsAffected()
+			if n > 0 {
+				if _, err := delRewriteStmt.Exec(it.RemoteID); err != nil {
+					return nil, fmt.Errorf("delete asset_rewrite %s: %w", it.RemoteID, err)
+				}
+			}
+		} else {
+			res, err := updStmt.Exec(nullIfEmpty(errMsg), now, it.RemoteID)
+			if err != nil {
+				return nil, fmt.Errorf("requeue corrupt asset %s: %w", it.RemoteID, err)
+			}
+			n, _ = res.RowsAffected()
 		}
-		n, _ := res.RowsAffected()
 		if n > 0 {
 			outcomes[i].Requeued = true
 		} else {

@@ -20,11 +20,12 @@ type Config struct {
 	SitesFile    string
 
 	// MySQL + optional SSH bastion
-	MySQLDSN         string
-	MySQLTablePrefix string
-	MySQLMapTable    string
-	MySQLIDMetaKey   string
-	MySQLStubMetaKey string
+	MySQLDSN             string
+	MySQLTablePrefix     string
+	MySQLMapTable        string
+	MySQLIDMetaKey       string
+	MySQLStubMetaKey     string
+	MySQLOrigFileMetaKey string
 
 	SSHHost            string
 	SSHUser            string
@@ -68,11 +69,12 @@ func FromEnv() Config {
 		ImageCDNBase: strings.TrimRight(envStr("ARCXP_MEDIA_IMAGE_CDN", "https://cloudfront-us-east-1.images.arcpublishing.com"), "/"),
 		SitesFile:    envStr("ARCXP_MEDIA_SITES_FILE", ""),
 
-		MySQLDSN:         envStr("ARCXP_MEDIA_MYSQL_DSN", ""),
-		MySQLTablePrefix: envStr("ARCXP_MEDIA_MYSQL_TABLE_PREFIX", "wp_"),
-		MySQLMapTable:    envStr("ARCXP_MEDIA_MYSQL_MAP_TABLE", "wp_arcxp_migration_map_post"),
-		MySQLIDMetaKey:   envStr("ARCXP_MEDIA_MYSQL_ID_META_KEY", "_arc_id"),
-		MySQLStubMetaKey: envStr("ARCXP_MEDIA_MYSQL_STUB_META_KEY", "_arc_media_stub"),
+		MySQLDSN:             envStr("ARCXP_MEDIA_MYSQL_DSN", ""),
+		MySQLTablePrefix:     envStr("ARCXP_MEDIA_MYSQL_TABLE_PREFIX", "wp_"),
+		MySQLMapTable:        envStr("ARCXP_MEDIA_MYSQL_MAP_TABLE", "wp_arcxp_migration_map_post"),
+		MySQLIDMetaKey:       envStr("ARCXP_MEDIA_MYSQL_ID_META_KEY", "_arc_id"),
+		MySQLStubMetaKey:     envStr("ARCXP_MEDIA_MYSQL_STUB_META_KEY", "_arc_media_stub"),
+		MySQLOrigFileMetaKey: envStr("ARCXP_MEDIA_MYSQL_ORIG_FILE_META_KEY", "_arc_original_file"),
 
 		SSHHost:            envStr("ARCXP_MEDIA_SSH_HOST", ""),
 		SSHUser:            envStr("ARCXP_MEDIA_SSH_USER", ""),

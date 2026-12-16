@@ -355,3 +355,36 @@ func TestMySQLIdentifierValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestManifestOriginalFilePreNormalizedStub(t *testing.T) {
+	dir := t.TempDir()
+	manifestPath := filepath.Join(dir, "prenorm.ndjson")
+	line := `{"remote_id":"ARC_JFIF","blog_id":2,"site_slug":"mexico","wp_post_id":99,"attached_file":"metroworldnews/ARC_JFIF.jpg","original_file":"metroworldnews/ARC_JFIF.jfif"}` + "\n"
+	if err := os.WriteFile(manifestPath, []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var got []store.SeedItem
+	_, err := StreamManifest(ManifestOptions{
+		Path:         manifestPath,
+		ImageCDNBase: "https://cdn.example",
+	}, func(batch []store.SeedItem) (store.SeedStats, error) {
+		got = append(got, batch...)
+		return store.SeedStats{AssetsInserted: len(batch), PlacementsNew: len(batch)}, nil
+	})
+	if err != nil {
+		t.Fatalf("StreamManifest: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("expected 1 item, got %d", len(got))
+	}
+	if got[0].PoolRel != "metroworldnews/ARC_JFIF.jfif" {
+		t.Errorf("PoolRel = %q, want metroworldnews/ARC_JFIF.jfif", got[0].PoolRel)
+	}
+	if got[0].URL != "https://cdn.example/metroworldnews/ARC_JFIF.jfif" {
+		t.Errorf("URL = %q, want https://cdn.example/metroworldnews/ARC_JFIF.jfif", got[0].URL)
+	}
+	if got[0].DestRel != "sites/2/metroworldnews/ARC_JFIF.jpg" {
+		t.Errorf("DestRel = %q, want sites/2/metroworldnews/ARC_JFIF.jpg", got[0].DestRel)
+	}
+}

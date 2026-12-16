@@ -48,9 +48,15 @@ func init() {
 			}
 
 			fmt.Fprintf(cmd.OutOrStdout(), "Canonical Pool Assets (unique):\n")
-			fmt.Fprintf(cmd.OutOrStdout(), "  total=%d  pending=%d  in_progress=%d  completed=%d  failed=%d  pool_size=%s\n\n",
-				sum.UniqueAssetsTotal, sum.UniqueAssetsPending, sum.UniqueAssetsInProg,
-				sum.UniqueAssetsCompleted, sum.UniqueAssetsFailed, formatBytes(sum.PoolBytes))
+			if sum.UniqueAssetsRewritten > 0 {
+				fmt.Fprintf(cmd.OutOrStdout(), "  total=%d  pending=%d  in_progress=%d  completed=%d  failed=%d  rewritten=%d  pool_size=%s\n\n",
+					sum.UniqueAssetsTotal, sum.UniqueAssetsPending, sum.UniqueAssetsInProg,
+					sum.UniqueAssetsCompleted, sum.UniqueAssetsFailed, sum.UniqueAssetsRewritten, formatBytes(sum.PoolBytes))
+			} else {
+				fmt.Fprintf(cmd.OutOrStdout(), "  total=%d  pending=%d  in_progress=%d  completed=%d  failed=%d  pool_size=%s\n\n",
+					sum.UniqueAssetsTotal, sum.UniqueAssetsPending, sum.UniqueAssetsInProg,
+					sum.UniqueAssetsCompleted, sum.UniqueAssetsFailed, formatBytes(sum.PoolBytes))
+			}
 
 			if len(sum.Sites) > 0 {
 				fmt.Fprintln(cmd.OutOrStdout(), "Per-Site Placements & Chunks:")

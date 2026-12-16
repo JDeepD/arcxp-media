@@ -176,6 +176,7 @@ type MySQLStubsOptions struct {
 	TablePrefix     string // default "wp_"
 	IDMetaKey       string // default "_arc_id"
 	StubMetaKey     string // default "_arc_media_stub"
+	OrigFileMetaKey string // default "_arc_original_file"
 	IncludeNonStubs bool   // false = only rows carrying _arc_media_stub='1'
 	ImageCDNBase    string
 	Sites           []config.Site
@@ -218,6 +219,10 @@ func (s *MySQLSource) StreamWordPressStubs(
 	stubMetaKey := opts.StubMetaKey
 	if stubMetaKey == "" {
 		stubMetaKey = "_arc_media_stub"
+	}
+	origFileMetaKey := opts.OrigFileMetaKey
+	if origFileMetaKey == "" {
+		origFileMetaKey = "_arc_original_file"
 	}
 	cdnBase := strings.TrimRight(opts.ImageCDNBase, "/")
 	fromBound, hasFrom, err := ParseDateBound(opts.ModFrom, false)
@@ -267,7 +272,7 @@ func (s *MySQLSource) StreamWordPressStubs(
 
 			stubJoin := ""
 			var args []any
-			args = append(args, "_wp_attached_file", idMetaKey)
+			args = append(args, "_wp_attached_file", idMetaKey, origFileMetaKey)
 			if !opts.IncludeNonStubs {
 				stubJoin = fmt.Sprintf(`INNER JOIN %s ms ON ms.post_id = p.ID AND ms.meta_key = ? AND ms.meta_value = '1'`, qMetaTbl)
 				args = append(args, stubMetaKey)
@@ -277,15 +282,17 @@ func (s *MySQLSource) StreamWordPressStubs(
 SELECT p.ID,
        COALESCE(ma.meta_value, '') AS arc_id,
        mf.meta_value               AS attached_file,
+       COALESCE(mo.meta_value, '') AS orig_file,
        COALESCE(p.post_mime_type, ''),
        COALESCE(CAST(p.post_date_gmt AS CHAR), ''),
        COALESCE(CAST(p.post_modified_gmt AS CHAR), '')
 FROM %s p
 INNER JOIN %s mf ON mf.post_id = p.ID AND mf.meta_key = ?
 LEFT JOIN  %s ma ON ma.post_id = p.ID AND ma.meta_key = ?
+LEFT JOIN  %s mo ON mo.post_id = p.ID AND mo.meta_key = ?
 %s
 WHERE p.post_type = 'attachment'
-  AND p.ID > ?`, qPostsTbl, qMetaTbl, qMetaTbl, stubJoin)
+  AND p.ID > ?`, qPostsTbl, qMetaTbl, qMetaTbl, qMetaTbl, stubJoin)
 
 			args = append(args, afterID)
 			if hasFrom {
@@ -309,8 +316,8 @@ WHERE p.post_type = 'attachment'
 			for rows.Next() {
 				count++
 				var wpID int64
-				var arcID, attached, mimeType, created, modified string
-				if err := rows.Scan(&wpID, &arcID, &attached, &mimeType, &created, &modified); err != nil {
+				var arcID, attached, origFile, mimeType, created, modified string
+				if err := rows.Scan(&wpID, &arcID, &attached, &origFile, &mimeType, &created, &modified); err != nil {
 					rows.Close()
 					return sum, err
 				}
@@ -322,12 +329,18 @@ WHERE p.post_type = 'attachment'
 				var poolRel, destRel string
 				if remoteID != "" {
 					// Arc-tracked attachment: deduplicate canonically across subsites.
-					poolRel = config.PoolRelFromAttachedFile(attached)
-					if poolRel == "" {
+					// When _arc_original_file is present (stub path pre-normalized to .jpg),
+					// download from the original Arc path while keeping the normalized dest_rel.
+					destPoolRel := config.PoolRelFromAttachedFile(attached)
+					if destPoolRel == "" {
 						sum.RowsSkipped++
 						continue
 					}
-					destRel = config.DestRelForBlog(site.BlogID, poolRel)
+					poolRel = destPoolRel
+					if orig := config.PoolRelFromAttachedFile(origFile); orig != "" {
+						poolRel = orig
+					}
+					destRel = config.DestRelForBlog(site.BlogID, destPoolRel)
 				} else {
 					// WP-native attachment without _arc_id: keep site-scoped pool path and
 					// remote_id so distinct subsites with identical sub-paths never collide.

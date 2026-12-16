@@ -32,6 +32,7 @@ func init() {
 		mapTable        string
 		idMetaKey       string
 		stubMetaKey     string
+		origFileMetaKey string
 		cdnBase         string
 		siteArg         string
 		batchArg        string
@@ -155,6 +156,7 @@ Unless --no-backup is passed, an automatic SQLite snapshot is saved in backups/ 
 					TablePrefix:     tablePrefix,
 					IDMetaKey:       idMetaKey,
 					StubMetaKey:     stubMetaKey,
+					OrigFileMetaKey: origFileMetaKey,
 					IncludeNonStubs: includeNonStubs,
 					ImageCDNBase:    cdnBase,
 					Sites:           sitesToQuery,
@@ -224,6 +226,7 @@ Unless --no-backup is passed, an automatic SQLite snapshot is saved in backups/ 
 	f.StringVar(&mapTable, "map-table", cfg.MySQLMapTable, "Migration map table name for --source-mode map (ARCXP_MEDIA_MYSQL_MAP_TABLE)")
 	f.StringVar(&idMetaKey, "id-meta-key", cfg.MySQLIDMetaKey, "Postmeta key holding Arc ID (ARCXP_MEDIA_MYSQL_ID_META_KEY)")
 	f.StringVar(&stubMetaKey, "stub-meta-key", cfg.MySQLStubMetaKey, "Postmeta key flagging stubs (ARCXP_MEDIA_MYSQL_STUB_META_KEY)")
+	f.StringVar(&origFileMetaKey, "orig-file-meta-key", cfg.MySQLOrigFileMetaKey, "Postmeta key holding pre-normalized Arc path (ARCXP_MEDIA_MYSQL_ORIG_FILE_META_KEY)")
 	f.StringVar(&cdnBase, "cdn-base", cfg.ImageCDNBase, "Arc image CDN base URL (ARCXP_MEDIA_IMAGE_CDN)")
 	f.StringVar(&siteArg, "site", "", "Target site slug(s) or blog ID(s), comma-separated (e.g. main or 2,3)")
 	f.StringVar(&batchArg, "batch", "", "Target rollout batch: configured batch name from --sites-file, or all")

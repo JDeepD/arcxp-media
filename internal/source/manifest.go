@@ -26,6 +26,7 @@ type ManifestRow struct {
 	Website      string `json:"website"` // alias for site_slug
 	WPPostID     int64  `json:"wp_post_id"`
 	AttachedFile string `json:"attached_file"` // WordPress _wp_attached_file
+	OriginalFile string `json:"original_file"` // Optional _arc_original_file (pre-normalized source path)
 	PoolRel      string `json:"pool_rel"`
 	DestRel      string `json:"dest_rel"`
 	URL          string `json:"url"`
@@ -262,6 +263,9 @@ func normalizeManifestRow(row ManifestRow, opts ManifestOptions, fromBound time.
 		}
 		remoteID = fmt.Sprintf("blog%d:%s", blogID, destRel)
 	} else {
+		if poolRel == "" && strings.TrimSpace(row.OriginalFile) != "" {
+			poolRel = config.PoolRelFromAttachedFile(row.OriginalFile)
+		}
 		if poolRel == "" && row.URL != "" {
 			if urlPath := siteScopedPathFromURL(row.URL); strings.HasPrefix(urlPath, "sites/") {
 				poolRel = urlPath
@@ -280,7 +284,11 @@ func normalizeManifestRow(row ManifestRow, opts ManifestOptions, fromBound time.
 			return store.SeedItem{}, false, nil // skip malformed row with no path or URL
 		}
 		if destRel == "" {
-			destRel = config.DestRelForBlog(blogID, poolRel)
+			destSource := config.PoolRelFromAttachedFile(row.AttachedFile)
+			if destSource == "" {
+				destSource = poolRel
+			}
+			destRel = config.DestRelForBlog(blogID, destSource)
 		}
 	}
 
