@@ -6,7 +6,7 @@ require (
 	github.com/go-sql-driver/mysql v1.8.1
 	github.com/joho/godotenv v1.5.1
 	github.com/spf13/cobra v1.8.1
-	golang.org/x/crypto v0.36.0
+	golang.org/x/crypto v0.52.0
 	golang.org/x/image v0.48.0
 	golang.org/x/time v0.11.0
 	modernc.org/sqlite v1.34.1
