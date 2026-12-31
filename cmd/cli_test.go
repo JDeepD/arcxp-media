@@ -404,3 +404,124 @@ func TestCLINormalizeExportRewritesAndPack(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIUploadFromPoolAndEnvVars(t *testing.T) {
+	dir := t.TempDir()
+	binPath := filepath.Join(dir, "arcxp-media-test")
+
+	build := exec.Command("go", "build", "-o", binPath, "..")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build CLI: %v\n%s", err, out)
+	}
+
+	// Local server serves image downloads AND answers VIP HTTP HEAD checks.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write([]byte("cli-upload-jpeg-bytes"))
+	}))
+	defer srv.Close()
+
+	// Fake vip binary that asserts --force is passed and emits VIP-CLI 4.0.8 Status: COMPLETED.
+	fakeVIP := filepath.Join(dir, "fake-vip")
+	fakeScript := `#!/bin/sh
+has_force=0
+for arg in "$@"; do
+  if [ "$arg" = "--force" ]; then
+    has_force=1
+  fi
+done
+if [ "$has_force" -ne 1 ]; then
+  echo "Are you sure you want to import? (y/N) false"
+  exit 0
+fi
+echo "Imported Files: 2/2 - 100%"
+printf "Status: COMPLETED \033[32m✓\033[39m : The imported files should be visible on your App\n"
+exit 0
+`
+	if err := os.WriteFile(fakeVIP, []byte(fakeScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	workDir := filepath.Join(dir, "work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed 3 assets directly via manifest (blog_id=1) — then delete placements to test --from-pool.
+	manifestPath := filepath.Join(workDir, "stubs.ndjson")
+	lines := strings.Join([]string{
+		`{"remote_id":"U1","blog_id":1,"site_slug":"main","attached_file":"org/U1.jpg","url":"` + srv.URL + `/org/U1.jpg"}`,
+		`{"remote_id":"U2","blog_id":1,"site_slug":"main","attached_file":"org/U2.jpg","url":"` + srv.URL + `/org/U2.jpg"}`,
+		`{"remote_id":"U3","blog_id":1,"site_slug":"main","attached_file":"org/U3.jpg","url":"` + srv.URL + `/org/U3.jpg"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(manifestPath, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(extraEnv []string, args ...string) (string, string, error) {
+		c := exec.Command(binPath, args...)
+		c.Dir = workDir
+		c.Env = append(os.Environ(), extraEnv...)
+		var outBuf, errBuf bytes.Buffer
+		c.Stdout = &outBuf
+		c.Stderr = &errBuf
+		err := c.Run()
+		return outBuf.String(), errBuf.String(), err
+	}
+
+	if out, errOut, err := run(nil, "seed", "--manifest", manifestPath); err != nil {
+		t.Fatalf("seed: %v\n%s\n%s", err, out, errOut)
+	}
+	if out, errOut, err := run(nil, "download", "--concurrency", "2"); err != nil {
+		t.Fatalf("download: %v\n%s\n%s", err, out, errOut)
+	}
+	if out, errOut, err := run(nil, "query", "DELETE FROM placements"); err != nil {
+		t.Fatalf("clear placements: %v\n%s\n%s", err, out, errOut)
+	}
+
+	// Verify ARCXP_MEDIA_VIP_APP and ARCXP_MEDIA_VIP_BIN env vars are picked up
+	// without passing --app or --vip-bin on the CLI.
+	vipEnv := []string{
+		"ARCXP_MEDIA_VIP_APP=my-app.production",
+		"ARCXP_MEDIA_VIP_BIN=" + fakeVIP,
+	}
+
+	// 1. Dry-run 1 chunk of 2 files.
+	if out, errOut, err := run(vipEnv, "upload", "--from-pool", "--size-mb", "0", "--max-files", "2", "--max-chunks", "1", "--dry-run"); err != nil {
+		t.Fatalf("upload dry-run: %v\n%s\n%s", err, out, errOut)
+	}
+
+	// 2. Real rolling upload of all 3 files (chunks of 2 + 1) with HTTP verification and zero delay.
+	out, errOut, err := run(vipEnv, "upload", "--from-pool", "--size-mb", "0", "--max-files", "2", "--import-delay", "0", "--verify-url-base", srv.URL+"/wp-content/uploads", "--verify-sample", "2")
+	if err != nil {
+		t.Fatalf("upload failed: %v\nstdout=%s\nstderr=%s", err, out, errOut)
+	}
+	if !strings.Contains(out, "packed=2") || !strings.Contains(out, "imported=2") || !strings.Contains(out, "deleted=2") || !strings.Contains(out, "files=3") {
+		t.Fatalf("unexpected upload summary:\nstdout=%s\nstderr=%s", out, errOut)
+	}
+	if !strings.Contains(out, "verify summary: checked=3 ok=3 failed=0") {
+		t.Fatalf("expected verify summary checked=3 ok=3, got:\nstdout=%s", out)
+	}
+
+	// 3. Status confirms all 3 placements packed and 2 chunks imported.
+	statusOut, errOut, err := run(nil, "status", "--json")
+	if err != nil {
+		t.Fatalf("status: %v\n%s\n%s", err, statusOut, errOut)
+	}
+	var payload struct {
+		Sites []struct {
+			PlacementsPacked int64 `json:"placements_packed"`
+			ChunksImported   int64 `json:"chunks_imported"`
+		} `json:"sites"`
+	}
+	if err := json.Unmarshal([]byte(statusOut), &payload); err != nil {
+		t.Fatalf("parse status: %v\n%s", err, statusOut)
+	}
+	if len(payload.Sites) != 1 || payload.Sites[0].PlacementsPacked != 3 || payload.Sites[0].ChunksImported != 2 {
+		t.Fatalf("unexpected post-upload status: %+v", payload)
+	}
+}

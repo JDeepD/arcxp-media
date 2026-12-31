@@ -18,8 +18,11 @@ func init() {
 		sizeMB        int
 		maxFileMB     int
 		maxFiles      int
+		maxChunks     int
+		maxTotalFiles int
 		compression   int
 		jobs          int
+		fromPool      bool
 		allowExt      string
 		extraExt      string
 		allowAnyExt   bool
@@ -51,6 +54,10 @@ or normalized; they are marked SKIPPED:<reason> and can be exported with --repor
 			}
 			defer st.Close()
 
+			if sizeMB == 0 && maxFiles == 0 {
+				return fmt.Errorf("either --size-mb or --max-files must be > 0")
+			}
+
 			multisite := reg.IsMultisite()
 			if len(sites) == 0 {
 				// Use any sites present in placements (falling back to registry), so
@@ -59,7 +66,7 @@ or normalized; they are marked SKIPPED:<reason> and can be exported with --repor
 				if err != nil {
 					return err
 				}
-				if len(seeded) > 0 {
+				if len(seeded) > 0 && !fromPool {
 					for _, ss := range seeded {
 						s := config.Site{BlogID: ss.BlogID, Slug: ss.SiteSlug, Name: ss.SiteSlug}
 						if known, ok := reg.ByID(ss.BlogID); ok {
@@ -84,9 +91,12 @@ or normalized; they are marked SKIPPED:<reason> and can be exported with --repor
 				Sites:            sites,
 				ChunkSizeMB:      sizeMB,
 				MaxFilesPerChunk: maxFiles,
+				MaxChunks:        maxChunks,
+				MaxTotalFiles:    maxTotalFiles,
 				Compression:      compression,
 				Jobs:             jobs,
 				Multisite:        multisite,
+				FromPool:         fromPool,
 				DryRun:           dryRun,
 				Validator:        val,
 				LogFn: func(format string, a ...any) {
@@ -133,11 +143,14 @@ or normalized; they are marked SKIPPED:<reason> and can be exported with --repor
 	f := cmd.Flags()
 	f.StringVar(&siteArg, "site", "", "Target site slug(s) or blog ID(s), comma-separated")
 	f.StringVar(&batchArg, "batch", "", "Target rollout batch: configured batch name from --sites-file, or all")
-	f.IntVar(&sizeMB, "size-mb", cfg.ChunkSizeMB, "Target max zip chunk size in MB (ARCXP_MEDIA_CHUNK_SIZE_MB)")
+	f.IntVar(&sizeMB, "size-mb", cfg.ChunkSizeMB, "Target max zip chunk size in MB; 0 = unlimited when --max-files > 0 (ARCXP_MEDIA_CHUNK_SIZE_MB)")
 	f.IntVar(&maxFileMB, "max-file-mb", cfg.MaxFileMB, "Max single file size in MB (ARCXP_MEDIA_MAX_FILE_MB)")
 	f.IntVar(&maxFiles, "max-files", 0, "Optional max files per zip chunk (0 = unlimited)")
+	f.IntVar(&maxChunks, "max-chunks", 0, "Optional max total zip chunks to pack in this run (0 = unlimited)")
+	f.IntVar(&maxTotalFiles, "max-total-files", 0, "Optional max total files to pack in this run (0 = unlimited)")
 	f.IntVar(&compression, "compression", 0, "Zip compression: 0 = Store (recommended for images), 1 = Deflate")
 	f.IntVar(&jobs, "jobs", cfg.PackJobs, "Max sites to pack concurrently (ARCXP_MEDIA_PACK_JOBS)")
+	f.BoolVar(&fromPool, "from-pool", false, "Pack completed pool assets directly into a single target site without pre-seeding placements")
 	f.StringVar(&allowExt, "allow-ext", cfg.VIPAllowExt, "Strict VIP extension allowlist CSV (ARCXP_MEDIA_VIP_ALLOW_EXT)")
 	f.StringVar(&extraExt, "extra-ext", "", "Extra extensions to append to the allowlist (e.g. jfif,pdf)")
 	f.BoolVar(&allowAnyExt, "allow-any-ext", false, "Allow any file with a dot extension (disables strict allowlist)")

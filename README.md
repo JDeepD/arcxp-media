@@ -14,7 +14,7 @@ Single static Go binary for migrating media from **Arc XP** to **WordPress VIP**
 - **Native Go HTTP/2 worker pool:** parallel downloads (`--concurrency`, default `64`), persistent HTTP/2 connections, atomic `.part` -> rename writes with `Content-Length` verification, `os.Stat` skip-existing fast-path, `--rps` / `--max-mbps` throttling, shared adaptive `429`/`503` `Retry-After` backoff, and graceful Ctrl-C drain.
 - **Deterministic VIP extension normalization (`normalize` + `export-rewrites`):** keeps `download` raw/verbatim so S3 ETags stay verifiable, then deterministically normalizes non-VIP image extensions (`.jfif`, `.tif`/`.tiff`, `.bmp`, `.heic`, malformed/missing extensions) to `.jpg` — lossless `os.Rename` when magic bytes are already JPEG, pure-Go transcode for TIFF/BMP/PNG/GIF/WebP (with white alpha compositing and TIFF EXIF orientation), optional external converter for HEIC (`heif-convert`/`magick`/`convert`/`ffmpeg`), leaving valid `.jpg`/`.jpeg`/`.png`/`.gif`/`.webp`/`.ico`/`.avif`/`.mp4` files untouched. Every rewrite is logged in `asset_rewrites` and exportable via `export-rewrites`.
 - **Strict VIP compliance at pack time:** `pack` streams directly from `pool/` into store-only (`zip.Store`) zips with zero staging copies, validates VIP path/size/extension rules (`<= 255` chars, `<= max-file-mb`, no hidden segments, configurable allowlist), and exports rejected items via `--report-skipped <file.csv>`.
-- **Safe sequential VIP importing & stub backfill:** runs `vip @<app> import media` under an exclusive `flock`, logs every attempt, supports `--delete-after-import`, and exports `export-backfill` NDJSON[.gz] for WordPress stub cleanup.
+- **Rolling bounded-disk VIP uploads (`upload`) & sequential imports (`import`):** `upload` packs one zip at a time (bounded by `--size-mb` and/or `--max-files`, with optional `--max-chunks`, `--max-total-files`, and `--from-pool` for direct Media Hub uploads), runs `vip @<app> import media --force` under an exclusive `flock`, verifies `Status: COMPLETED` plus optional HTTP `HEAD` spot-checks (`--verify-url-base`), and deletes each local zip after confirmed import so disk usage never exceeds one chunk. `export-backfill` emits NDJSON[.gz] for WordPress stub cleanup.
 
 ## Install
 
@@ -71,16 +71,19 @@ arcxp-media normalize --dry-run --report logs/normalize-plan.csv
 arcxp-media normalize --quarantine-dir pool-originals --report logs/normalize-applied.csv
 arcxp-media export-rewrites --out logs/rewrites.ndjson.gz
 
-# 3. Validate & pack VIP-compliant 15 GB store-only zips
-arcxp-media pack --size-mb 15360 --report-skipped logs/skipped.csv
+# 3. Rolling bounded-disk upload (packs 1 zip at a time, uploads to VIP, deletes zip, repeats)
+#    Smoke test 10 files in 1 zip first (add --from-pool if uploading directly from pool/ without seeded placements):
+arcxp-media upload --app my-app.production --max-files 10 --max-chunks 1 --dry-run
+arcxp-media upload --app my-app.production --size-mb 15360 --max-files 45000 --report-skipped logs/skipped.csv
 
-# 4. Sequentially import chunks into WordPress VIP
-arcxp-media import --app my-app.production --delete-after-import
+#    Or run pack and import as two separate stages:
+# arcxp-media pack --size-mb 15360 --report-skipped logs/skipped.csv
+# arcxp-media import --app my-app.production --delete-after-import
 
-# 5. Export imported placements for WP-CLI stub backfill
+# 4. Export imported placements for WP-CLI stub backfill
 arcxp-media export-backfill --out logs/backfill.ndjson.gz
 
-# 6. Check progress
+# 5. Check progress
 arcxp-media status
 ```
 
@@ -106,7 +109,7 @@ arcxp-media export-backfill --batch pilot --out logs/backfill-pilot.ndjson.gz
 ```text
 arcxp-media/
 ├── main.go
-├── cmd/                       # Cobra subcommands (seed, download, verify, normalize, export-rewrites, pack, import, export-backfill, status, query, sites)
+├── cmd/                       # Cobra subcommands (seed, download, verify, normalize, export-rewrites, pack, import, upload, export-backfill, status, query, sites)
 ├── internal/
 │   ├── config/                # ARCXP_MEDIA_* env loading & single-site/multisite registry
 │   ├── store/                 # Pure-Go SQLite schema, WAL, backups, batch queries, asset_rewrites audit log
@@ -115,7 +118,8 @@ arcxp-media/
 │   ├── verifier/              # Pool integrity verifier (stat, MD5/ETag hash, native pixel decode, safe requeue)
 │   ├── normalizer/            # Deterministic VIP extension normalizer (magic-byte sniff, lossless rename, JPEG transcode)
 │   ├── packer/                # VIP rule validator, store-only streaming zip packer, skipped CSV exporter
-│   └── importer/              # flock-guarded sequential `vip import media` runner
+│   ├── importer/              # flock-guarded sequential `vip import media` runner + VIP-CLI 4.0.8 log parser
+│   └── uploader/              # Rolling pack -> VIP upload -> optional HTTP verify -> cleanup orchestrator
 ├── examples/
 │   ├── sites.multisite.sample.json
 │   └── sites.mwn.json

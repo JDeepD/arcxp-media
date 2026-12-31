@@ -17,25 +17,27 @@ import (
 // Version is set at build time via -ldflags.
 var Version = "dev"
 
-var cfg config.Config
+// cfg is initialized at package-var init time (before any subcommand init() runs)
+// so flag defaults across all cmd/*.go files see .env and ARCXP_MEDIA_* env vars
+// regardless of filename alphabetical order.
+var cfg = func() config.Config {
+	_ = godotenv.Load()
+	return config.FromEnv()
+}()
 
 var rootCmd = &cobra.Command{
 	Use:   "arcxp-media",
 	Short: "Arc XP WordPress media migration CLI for WordPress VIP",
-	Long: `arcxp-media tracks, downloads, packs, and imports Arc XP WordPress media
+	Long: `arcxp-media tracks, downloads, packs, and uploads Arc XP WordPress media
 into WordPress VIP from a single SQLite source of truth (media.db).
 
 Pipeline:
-  seed  ->  download  ->  verify  ->  normalize  ->  pack  ->  import  ->  export-backfill`,
+  seed  ->  download  ->  verify  ->  normalize  ->  pack -> import (or upload)  ->  export-backfill`,
 	SilenceUsage: true,
 	Version:      Version,
 }
 
 func init() {
-	// Load .env if present in cwd (ignore missing file).
-	_ = godotenv.Load()
-	cfg = config.FromEnv()
-
 	pf := rootCmd.PersistentFlags()
 	pf.StringVar(&cfg.DBPath, "db", cfg.DBPath, "Path to SQLite tracking database (ARCXP_MEDIA_DB)")
 	pf.StringVar(&cfg.PoolDir, "pool", cfg.PoolDir, "Directory for canonical downloaded binaries (ARCXP_MEDIA_POOL_DIR)")

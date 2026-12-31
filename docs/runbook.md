@@ -138,7 +138,31 @@ arcxp-media download --batch pilot --concurrency 64 --rps 150
   arcxp-media download --retry-failed --max-attempts 5 --concurrency 32
   ```
 
-### Step 3: Validate & Pack VIP Zip Chunks
+### Step 3 & 4 (Recommended for Large Libraries): Rolling `upload` Command
+
+When you do not want terabytes of packed zips sitting on disk at once, use `upload` to pack **one zip at a time** (bounded by `--size-mb` and/or `--max-files`), upload it via `vip @<app> import media --force`, confirm `Status: COMPLETED` (plus optional HTTP `HEAD` checks), and delete the zip before moving on:
+
+```bash
+# Preview plan without writing zips or modifying media.db:
+arcxp-media upload --app my-app.production --max-files 10 --max-chunks 1 --dry-run
+
+# Smoke test 10 images in 1 zip (pass --from-pool --sites-file "" to upload completed pool/ files directly to blog 1):
+arcxp-media upload --from-pool --sites-file "" --app my-app.production \
+  --size-mb 0 --max-files 10 --max-chunks 1 \
+  --verify-url-base https://example.com/wp-content/uploads --verify-sample 10
+
+# Full rolling upload (15 GB or 45,000 files per zip, verifying 20 files per zip before deleting it):
+arcxp-media upload --from-pool --sites-file "" --app my-app.production \
+  --size-mb 15360 --max-files 45000 --extra-ext mp4 \
+  --verify-url-base https://example.com/wp-content/uploads --verify-sample 20 \
+  --report-skipped logs/skipped.csv
+```
+
+- Pass `--keep-zips` to retain local zip archives after import.
+- Pass `--max-chunks N` or `--max-total-files N` to cap a single run.
+- Interrupted runs automatically resume any already-packed chunk before packing fresh archives.
+
+### Step 3 (Two-Stage Alternative): Validate & Pack VIP Zip Chunks
 
 Always run `--dry-run` first to review chunk counts and skipped extensions:
 ```bash

@@ -29,7 +29,7 @@ func (m *mockRunner) Run(ctx context.Context, bin string, args []string, logWrit
 	if m.output != "" {
 		_, _ = logWriter.Write([]byte(m.output))
 	} else {
-		_, _ = logWriter.Write([]byte("mock vip import output\n"))
+		_, _ = logWriter.Write([]byte("Status: COMPLETED ✓ : The imported files should be visible on your App\n"))
 	}
 	if m.failOnce && m.calls == 1 {
 		return errors.New("transient VIP 502")
@@ -217,7 +217,7 @@ func TestImporterPerFileErrorsUnaccountedFailsClosed(t *testing.T) {
 
 	// VIP exits 0 and says 2 files failed, but only 1 path is listed (unaccounted failure).
 	mr := &mockRunner{
-		output: "Total files imported: 0\nFiles failed: 2\nERROR failed uploads/sites/2/myorg/BAD.jpg\n",
+		output: "Status: COMPLETED\nTotal files imported: 0\nFiles failed: 2\nERROR failed uploads/sites/2/myorg/BAD.jpg\n",
 	}
 	sum, err := Run(context.Background(), st, Options{
 		VIPApp:            "my-app.production",
@@ -277,7 +277,7 @@ func TestImporterZeroErrorsTextAndEmptyJSONPassesCleanly(t *testing.T) {
 	}, []int64{cands[0].PlacementID})
 
 	mr := &mockRunner{
-		output: fmt.Sprintf("Total files imported: 1\nFiles failed: 0\nFile errors exported to: %s\n", emptyJSON),
+		output: fmt.Sprintf("Status: COMPLETED ✓\nTotal files imported: 1\nFiles failed: 0\nFile errors exported to: %s\n", emptyJSON),
 	}
 	sum, err := Run(context.Background(), st, Options{
 		VIPApp:            "my-app.production",
@@ -435,5 +435,145 @@ func TestExecRunnerSendsSIGINTBeforeSIGKILL(t *testing.T) {
 	}
 	if time.Since(start) > 2*time.Second {
 		t.Fatalf("WaitDelay took too long: %s", time.Since(start))
+	}
+}
+
+func TestImporterVIP408ExitZeroWithoutCompletedFails(t *testing.T) {
+	cases := []struct {
+		name   string
+		output string
+	}{
+		{
+			name:   "declined confirmation prompt",
+			output: "Are you sure you want to import the contents of the URL? (y/N) false\n",
+		},
+		{
+			name:   "graphql import already running",
+			output: "\x1b[31mError:\x1b[39m Another media import is currently in progress.\n",
+		},
+		{
+			name:   "aborted import exiting 0",
+			output: "=============================================================\nStatus: Aborted ⚠️\nApp: my-app (PRODUCTION)\n=============================================================\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			logsDir := filepath.Join(dir, "logs")
+			zipPath := filepath.Join(dir, "chunk_0001.zip")
+			if err := os.WriteFile(zipPath, []byte("zipdata"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			st, err := store.Open(filepath.Join(dir, "media.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+
+			_, _ = st.UpsertSeedBatch([]store.SeedItem{
+				{RemoteID: "A1", URL: "https://cdn/myorg/A1.jpg", PoolRel: "myorg/A1.jpg", BlogID: 1, SiteSlug: "main", DestRel: "myorg/A1.jpg"},
+			})
+			_, _ = st.DB().Exec(`UPDATE assets SET status='completed', file_size=100`)
+			cands, _ := st.ListPackCandidates(1, 0, 10)
+			_ = st.CommitChunk(store.ChunkRecord{
+				ChunkName: "chunk_0001.zip", BlogID: 1, SiteSlug: "main", ChunkSeq: 1,
+				FilePath: zipPath, FileCount: 1, TotalBytes: 100, ZipBytes: 200,
+			}, []int64{cands[0].PlacementID})
+
+			mr := &mockRunner{output: tc.output}
+			sum, err := Run(context.Background(), st, Options{
+				VIPApp:            "my-app.production",
+				LogsDir:           logsDir,
+				Force:             true,
+				MaxRetries:        2,
+				RetryDelay:        1 * time.Millisecond,
+				DeleteAfterImport: true,
+				Runner:            mr,
+			})
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil (sum=%+v)", tc.name, sum)
+			}
+			if sum.ChunksImported != 0 || sum.ChunksFailed != 1 || sum.ChunksDeleted != 0 {
+				t.Fatalf("unexpected summary for %s: %+v", tc.name, sum)
+			}
+			if _, statErr := os.Stat(zipPath); statErr != nil {
+				t.Fatalf("zip must NOT be deleted when VIP did not complete: %v", statErr)
+			}
+			// Verify --force was passed.
+			foundForce := false
+			for _, a := range mr.lastArgs {
+				if a == "--force" {
+					foundForce = true
+				}
+			}
+			if !foundForce {
+				t.Fatalf("expected --force in vip args, got %v", mr.lastArgs)
+			}
+		})
+	}
+}
+
+func TestImporterVIP408AllErrorsHaveBeenExportedTo(t *testing.T) {
+	dir := t.TempDir()
+	logsDir := filepath.Join(dir, "logs")
+	zipPath := filepath.Join(dir, "chunk_0001.zip")
+	if err := os.WriteFile(zipPath, []byte("zipdata"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Exact VIP-CLI 4.0.8 JSON format from buildFileErrors().
+	errJSONPath := filepath.Join(dir, "media-import-my-app-1735600000000.json")
+	if err := os.WriteFile(errJSONPath, []byte(`[{"fileName":"uploads/myorg/BAD.jpg","errors":["File already exists"]}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_, _ = st.UpsertSeedBatch([]store.SeedItem{
+		{RemoteID: "OK1", URL: "https://cdn/myorg/OK1.jpg", PoolRel: "myorg/OK1.jpg", BlogID: 1, SiteSlug: "main", WPPostID: 10, DestRel: "myorg/OK1.jpg"},
+		{RemoteID: "BAD", URL: "https://cdn/myorg/BAD.jpg", PoolRel: "myorg/BAD.jpg", BlogID: 1, SiteSlug: "main", WPPostID: 11, DestRel: "myorg/BAD.jpg"},
+	})
+	_, _ = st.DB().Exec(`UPDATE assets SET status='completed', file_size=500`)
+	cands, _ := st.ListPackCandidates(1, 0, 10)
+	_ = st.CommitChunk(store.ChunkRecord{
+		ChunkName: "chunk_0001.zip", BlogID: 1, SiteSlug: "main", ChunkSeq: 1,
+		FilePath: zipPath, FileCount: 2, TotalBytes: 1000, ZipBytes: 1100,
+	}, []int64{cands[0].PlacementID, cands[1].PlacementID})
+
+	// Exact VIP-CLI 4.0.8 ANSI-colored output with carriage returns.
+	vipOut := fmt.Sprintf(
+		"Upload progress: 100%%\r\nImported Files: 1/2 - 50%% \x1b[32m✓\x1b[39m\n"+
+			"Status: COMPLETED \x1b[32m✓\x1b[39m : The imported files should be visible on your App\n"+
+			"\x1b[33m⚠️  All errors have been exported to \x1b[1m%s\x1b[22m\x1b[39m\n",
+		errJSONPath,
+	)
+
+	mr := &mockRunner{output: vipOut}
+	sum, err := Run(context.Background(), st, Options{
+		VIPApp:            "my-app.production",
+		LogsDir:           logsDir,
+		Force:             true,
+		ExportErrorsJSON:  true,
+		DeleteAfterImport: true,
+		Runner:            mr,
+	})
+	if err != nil {
+		t.Fatalf("expected partial import accounted cleanly, got: %v", err)
+	}
+	if sum.ChunksImported != 1 || sum.FilesFailed != 1 || sum.ChunksDeleted != 0 {
+		t.Fatalf("unexpected summary: %+v", sum)
+	}
+	if _, err := os.Stat(zipPath); err != nil {
+		t.Fatalf("expected zip preserved on partial file errors: %v", err)
+	}
+	skipped, err := st.ListSkippedPlacements([]int{1})
+	if err != nil || len(skipped) != 1 || skipped[0].RemoteID != "BAD" || skipped[0].Reason != "SKIPPED:vip-import-error" {
+		t.Fatalf("expected BAD marked SKIPPED:vip-import-error, got %+v err=%v", skipped, err)
 	}
 }

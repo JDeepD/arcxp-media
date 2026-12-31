@@ -18,6 +18,7 @@ func init() {
 		siteArg           string
 		batchArg          string
 		chunkName         string
+		force             bool
 		overwrite         bool
 		saveErrorLog      bool
 		exportErrorsJSON  bool
@@ -62,6 +63,7 @@ Tracks per-chunk status, attempts, error logs, and import timestamps in media.db
 				LogsDir:           cfg.LogsDir,
 				BlogIDs:           config.BlogIDs(sites),
 				ChunkName:         chunkName,
+				Force:             force,
 				Overwrite:         overwrite,
 				SaveErrorLog:      saveErrorLog,
 				ExportErrorsJSON:  exportErrorsJSON,
@@ -96,6 +98,7 @@ Tracks per-chunk status, attempts, error logs, and import timestamps in media.db
 	f.StringVar(&siteArg, "site", "", "Target site slug(s) or blog ID(s), comma-separated")
 	f.StringVar(&batchArg, "batch", "", "Target rollout batch: configured batch name from --sites-file, or all")
 	f.StringVar(&chunkName, "chunk", "", "Import one specific chunk name (e.g. chunk_0001.zip or site02_blog_chunk_0001.zip)")
+	f.BoolVar(&force, "force", true, "Pass --force to vip import media to skip interactive confirmation")
 	f.BoolVar(&overwrite, "overwrite", false, "Pass --overwriteExistingFiles to vip import media")
 	f.BoolVar(&saveErrorLog, "save-error-log", true, "Pass --saveErrorLog to vip import media")
 	f.BoolVar(&exportErrorsJSON, "export-errors-json", true, "Pass --exportFileErrorsToJson to vip import media")

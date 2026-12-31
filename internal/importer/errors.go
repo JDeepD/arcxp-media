@@ -15,13 +15,24 @@ import (
 	"github.com/jdeepd/arcxp-media/internal/config"
 )
 
-// importErrorReport summarizes per-file errors detected in a VIP media import log
-// and any referenced VIP error log / JSON export files.
+// importErrorReport summarizes completion status and per-file errors detected in
+// a VIP media import log and any referenced VIP error log / JSON export files.
 type importErrorReport struct {
+	FinalStatus      string   // last "Status: <STATE>" reported by VIP CLI (uppercased, e.g. COMPLETED, FAILED, ABORTED)
+	SawCompleted     bool     // true when VIP CLI confirmed completion (Status: COMPLETED or completed with errors)
+	ImportedFiles    int      // last X from "Imported Files: X/Y"
+	TotalFiles       int      // last Y from "Imported Files: X/Y"
 	ReportedFailures int      // highest non-zero failure count reported by VIP CLI
 	FailedDestRels   []string // deduplicated, normalized dest_rel paths that failed
 	HasUnknownErrors bool     // true if error artifacts existed without parseable file paths
 	ErrorFiles       []string // referenced VIP error log / JSON file paths inspected
+}
+
+func (r importErrorReport) isCompleted() bool {
+	if r.FinalStatus == "FAILED" || r.FinalStatus == "ABORTED" || r.FinalStatus == "CANCELLED" {
+		return false
+	}
+	return r.SawCompleted
 }
 
 func (r importErrorReport) hasErrors() bool {
@@ -29,31 +40,48 @@ func (r importErrorReport) hasErrors() bool {
 }
 
 var (
+	// Strips ANSI CSI escape sequences emitted by VIP CLI (chalk / single-line-log).
+	reANSI = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+
+	// Matches VIP CLI overall status lines, e.g.:
+	//   "Status: COMPLETED ✓ : The imported files should be visible on your App"
+	//   "Status: Aborted ⚠️"
+	//   "Status: FAILED ✕"
+	reStatusLine = regexp.MustCompile(`(?i)\bStatus\s*:\s*([A-Z_]+)\b`)
+
+	// Matches VIP CLI progress summary: "Imported Files: 45/50 - 90%"
+	reImportedFiles = regexp.MustCompile(`(?i)\bImported\s+Files\s*:\s*(\d+)\s*/\s*(\d+)\b`)
+
 	// Matches VIP CLI summary lines such as:
 	//   "Files failed: 3"
 	//   "Failed files: 3"
 	//   "Total files failed: 3"
 	//   "3 files failed"
 	//   "3 file(s) failed"
-	//   "Errors: 3"
-	reFailedAfter  = regexp.MustCompile(`(?i)\b(?:(?:total\s+)?(?:files?\s+failed|failed\s+files?|import\s+errors?|file\s+errors?))\s*[:=]\s*(\d+)\b`)
-	reFailedBefore = regexp.MustCompile(`(?i)\b(\d+)\s+files?\s+failed\b`)
+	//   "5 error(s) were found. File import errors report link expired."
+	reFailedAfter       = regexp.MustCompile(`(?i)\b(?:(?:total\s+)?(?:files?\s+failed|failed\s+files?|import\s+errors?|file\s+errors?))\s*[:=]\s*(\d+)\b`)
+	reFailedBefore      = regexp.MustCompile(`(?i)\b(\d+)\s+files?\s+failed\b`)
+	reReportLinkExpired = regexp.MustCompile(`(?i)\b(\d+)\s+error\(s\)\s+were\s+found\b`)
 
-	// Matches error log file paths printed by VIP CLI, e.g.:
+	// Matches error log file paths printed by VIP CLI, including VIP-CLI 4.0.8 wording:
+	//   "All errors have been exported to /work/media-import-app-123.json"
 	//   "Error log saved to: /path/to/media-import-error-log-123.txt"
-	//   "Exported file errors to: /path/to/media-import-errors-123.json"
-	reSavedErrorFile = regexp.MustCompile(`(?i)(?:error\s+log|file\s+errors?|errors?)\s+(?:saved|exported|written)\s+to\s*[:=]?\s*["']?([^\s"']+\.(?:json|txt|log))["']?`)
+	//   "File errors exported to: /path/to/media-import-errors-123.json"
+	reSavedErrorFile = regexp.MustCompile(`(?i)(?:all\s+errors?|error\s+log|file\s+errors?|errors?)\s+(?:have\s+been\s+|has\s+been\s+|were\s+|was\s+)?(?:saved|exported|written)\s+to\s*[:=]?\s*["']?([^\s"']+?\.(?:json|txt|log))["']?`)
 
-	// Matches summary warning without an explicit count.
-	reCompletedWithErrors = regexp.MustCompile(`(?i)\bcompleted\s+with\s+errors?\b`)
+	// Matches summary warnings indicating errors occurred even without a local error file.
+	reCompletedWithErrors  = regexp.MustCompile(`(?i)\bcompleted\s+with\s+errors?\b`)
+	reErrorReportGenerated = regexp.MustCompile(`(?i)error\s+report\s+file\s+has\s+been\s+generated`)
+	reCouldNotExport       = regexp.MustCompile(`(?i)could\s+not\s+(?:export|download)\s+(?:import\s+)?errors?`)
 
-	// Matches inline upload paths in error lines.
-	reUploadPath = regexp.MustCompile(`(?:https?://[^\s"'<>]+/)?(?:wp-content/)?uploads/([^\s"'<>:,;]+)`)
+	// Matches inline upload paths in error lines and VIP-CLI TXT error file headers.
+	reUploadPath  = regexp.MustCompile(`(?:https?://[^\s"'<>]+/)?(?:wp-content/)?uploads/([^\s"'<>:,;]+)`)
+	reTXTFileName = regexp.MustCompile(`(?i)^File\s+Name\s*:\s*(.+)$`)
 )
 
 // inspectImportLog parses the captured VIP CLI stdout/stderr log and any error
-// report files referenced inside it to detect per-file failures even when the
-// vip CLI exited with status 0.
+// report files referenced inside it to verify completion and detect per-file
+// failures even when the vip CLI exited with status 0.
 func inspectImportLog(logPath string) (importErrorReport, error) {
 	var rep importErrorReport
 	raw, err := os.ReadFile(logPath)
@@ -72,12 +100,32 @@ func inspectImportLog(logPath string) (importErrorReport, error) {
 		}
 	}
 
-	scanner := bufio.NewScanner(strings.NewReader(string(raw)))
+	// Normalize CR-delimited progress updates (e.g. single-line-log) into lines.
+	normalized := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+
+	scanner := bufio.NewScanner(strings.NewReader(normalized))
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+		line := strings.TrimSpace(reANSI.ReplaceAllString(scanner.Text(), ""))
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
+		}
+
+		if m := reStatusLine.FindStringSubmatch(line); len(m) == 2 {
+			st := strings.ToUpper(strings.TrimSpace(m[1]))
+			rep.FinalStatus = st
+			if st == "COMPLETED" {
+				rep.SawCompleted = true
+			}
+		}
+		if m := reImportedFiles.FindStringSubmatch(line); len(m) == 3 {
+			if proc, e1 := strconv.Atoi(m[1]); e1 == nil {
+				if tot, e2 := strconv.Atoi(m[2]); e2 == nil {
+					rep.ImportedFiles = proc
+					rep.TotalFiles = tot
+				}
+			}
 		}
 
 		for _, m := range reFailedAfter.FindAllStringSubmatch(line, -1) {
@@ -90,6 +138,12 @@ func inspectImportLog(logPath string) (importErrorReport, error) {
 				rep.ReportedFailures = n
 			}
 		}
+		for _, m := range reReportLinkExpired.FindAllStringSubmatch(line, -1) {
+			if n, convErr := strconv.Atoi(m[1]); convErr == nil && n > rep.ReportedFailures {
+				rep.ReportedFailures = n
+			}
+			rep.HasUnknownErrors = true
+		}
 		matchedErrFile := false
 		for _, m := range reSavedErrorFile.FindAllStringSubmatch(line, -1) {
 			matchedErrFile = true
@@ -101,6 +155,10 @@ func inspectImportLog(logPath string) (importErrorReport, error) {
 		}
 		if reCompletedWithErrors.MatchString(line) {
 			completedWithErrors = true
+			rep.SawCompleted = true
+		}
+		if reErrorReportGenerated.MatchString(line) || reCouldNotExport.MatchString(line) {
+			rep.HasUnknownErrors = true
 		}
 
 		// Extract upload paths from explicit error/failed lines in stdout/stderr
@@ -116,6 +174,14 @@ func inspectImportLog(logPath string) (importErrorReport, error) {
 	}
 	if err := scanner.Err(); err != nil {
 		return rep, fmt.Errorf("scan import log %q: %w", logPath, err)
+	}
+
+	// On completed imports where VIP reported Imported Files: X/Y with X < Y,
+	// ensure the missing files are counted as failures.
+	if rep.isCompleted() && rep.TotalFiles > 0 && rep.ImportedFiles < rep.TotalFiles {
+		if diff := rep.TotalFiles - rep.ImportedFiles; diff > rep.ReportedFailures {
+			rep.ReportedFailures = diff
+		}
 	}
 
 	// Inspect any VIP error files referenced in stdout/stderr.
@@ -169,7 +235,7 @@ func parseVIPErrorFile(path string) ([]string, bool, error) {
 		return paths, false, nil
 	}
 
-	// Plain-text VIP error log: extract uploads/... paths from non-empty lines.
+	// Plain-text VIP error log: extract File Name: headers and uploads/... paths.
 	var paths []string
 	var contentLines int
 	sc := bufio.NewScanner(strings.NewReader(trimmed))
@@ -178,6 +244,15 @@ func parseVIPErrorFile(path string) ([]string, bool, error) {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
+		}
+		if m := reTXTFileName.FindStringSubmatch(line); len(m) == 2 {
+			val := strings.TrimSpace(m[1])
+			if val != "" && !strings.EqualFold(val, "N/A") {
+				if norm := normalizeImportDestRel(val); norm != "" {
+					paths = append(paths, norm)
+					continue
+				}
+			}
 		}
 		matches := reUploadPath.FindAllStringSubmatch(line, -1)
 		if len(matches) > 0 {
@@ -252,7 +327,7 @@ func parseVIPErrorJSON(data []byte) (paths []string, entryCount int, ok bool) {
 }
 
 func extractPathFromObj(obj map[string]any) string {
-	for _, k := range []string{"file", "filePath", "file_path", "path", "filename", "fileName", "url", "source", "dest_rel"} {
+	for _, k := range []string{"file", "filePath", "file_path", "path", "filename", "fileName", "file_name", "mediaFile", "url", "source", "dest_rel"} {
 		if val, ok := obj[k]; ok {
 			if s, isStr := val.(string); isStr {
 				if norm := normalizeImportDestRel(s); norm != "" {

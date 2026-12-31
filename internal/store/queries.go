@@ -473,6 +473,140 @@ type PackCandidate struct {
 	FileSize    int64
 }
 
+// PoolCandidate is a completed asset not yet present in placements for a blog.
+type PoolCandidate struct {
+	RowID    int64
+	RemoteID string
+	PoolRel  string
+	FileSize int64
+}
+
+// ListPoolCandidatesForBlog returns completed assets (ordered by rowid) that do
+// not yet have a placement row for blogID.
+func (s *Store) ListPoolCandidatesForBlog(blogID int, afterRowID int64, limit int) ([]PoolCandidate, error) {
+	if limit <= 0 {
+		limit = 2000
+	}
+	rows, err := s.db.Query(`
+SELECT a.rowid, a.remote_id, a.pool_rel, COALESCE(a.file_size, 0)
+FROM assets a
+WHERE a.rowid > ?
+  AND a.status = 'completed'
+  AND NOT EXISTS (
+    SELECT 1 FROM placements p
+    WHERE p.blog_id = ? AND p.remote_id = a.remote_id
+  )
+ORDER BY a.rowid ASC
+LIMIT ?
+`, afterRowID, blogID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list pool candidates blog=%d: %w", blogID, err)
+	}
+	defer rows.Close()
+
+	var out []PoolCandidate
+	for rows.Next() {
+		var c PoolCandidate
+		if err := rows.Scan(&c.RowID, &c.RemoteID, &c.PoolRel, &c.FileSize); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// FindPackedDestRels checks which dest_rel values in destRels are already packed
+// into a non-skipped zip chunk for blogID. Uses idx_placements_dest_rel in
+// bounded batches so memory usage stays small even at millions of placements.
+func (s *Store) FindPackedDestRels(blogID int, destRels []string) (map[string]bool, error) {
+	out := make(map[string]bool)
+	if len(destRels) == 0 {
+		return out, nil
+	}
+
+	const batchSize = 500
+	for start := 0; start < len(destRels); start += batchSize {
+		end := start + batchSize
+		if end > len(destRels) {
+			end = len(destRels)
+		}
+		batch := destRels[start:end]
+		args := make([]any, 0, len(batch)+1)
+		args = append(args, blogID)
+		for _, rel := range batch {
+			args = append(args, rel)
+		}
+		q := fmt.Sprintf(`
+SELECT dest_rel
+FROM placements
+WHERE blog_id = ?
+  AND dest_rel IN (%s)
+  AND zip_chunk IS NOT NULL
+  AND zip_chunk NOT LIKE 'SKIPPED:%%'
+`, placeholders(len(batch)))
+		rows, err := s.db.Query(q, args...)
+		if err != nil {
+			return nil, fmt.Errorf("find packed dest_rels blog=%d: %w", blogID, err)
+		}
+		for rows.Next() {
+			var rel string
+			if err := rows.Scan(&rel); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[rel] = true
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// ListChunkDestRels returns up to limit non-skipped dest_rel paths belonging to
+// chunkName on blogID (evenly sampled across the chunk when it has more than limit files).
+func (s *Store) ListChunkDestRels(blogID int, chunkName string, limit int) ([]string, error) {
+	rows, err := s.db.Query(`
+SELECT dest_rel
+FROM placements
+WHERE blog_id = ?
+  AND zip_chunk = ?
+ORDER BY id ASC
+`, blogID, chunkName)
+	if err != nil {
+		return nil, fmt.Errorf("list chunk dest_rels %s: %w", chunkName, err)
+	}
+	defer rows.Close()
+
+	var all []string
+	for rows.Next() {
+		var rel string
+		if err := rows.Scan(&rel); err != nil {
+			return nil, err
+		}
+		all = append(all, rel)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if limit <= 0 || len(all) <= limit {
+		return all, nil
+	}
+	if limit == 1 {
+		return []string{all[0]}, nil
+	}
+	// Evenly pick limit items spanning first through last entry.
+	out := make([]string, 0, limit)
+	for i := 0; i < limit; i++ {
+		idx := i * (len(all) - 1) / (limit - 1)
+		out = append(out, all[idx])
+	}
+	return out, nil
+}
+
 // ListPackCandidates returns unpacked placements for blogID whose assets are downloaded.
 func (s *Store) ListPackCandidates(blogID int, afterPlacementID int64, limit int) ([]PackCandidate, error) {
 	if limit <= 0 {
@@ -559,8 +693,26 @@ type ChunkRecord struct {
 	ImportedAt string
 }
 
+// ChunkPlacementRef identifies a placement included in a sealed chunk.
+// When PlacementID > 0, the existing placement row is updated; when PlacementID == 0
+// (pool-direct packing), the placement row is inserted atomically with zip_chunk set.
+type ChunkPlacementRef struct {
+	PlacementID int64
+	RemoteID    string
+	DestRel     string
+}
+
 // CommitChunk atomically inserts a packed chunk and marks all included placements.
 func (s *Store) CommitChunk(c ChunkRecord, placementIDs []int64) error {
+	refs := make([]ChunkPlacementRef, len(placementIDs))
+	for i, id := range placementIDs {
+		refs[i] = ChunkPlacementRef{PlacementID: id}
+	}
+	return s.CommitChunkRefs(c, refs)
+}
+
+// CommitChunkRefs atomically inserts a packed chunk and updates or inserts all included placements.
+func (s *Store) CommitChunkRefs(c ChunkRecord, refs []ChunkPlacementRef) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("begin commit chunk tx: %w", err)
@@ -590,18 +742,44 @@ INSERT INTO chunks (
 	}
 	defer updStmt.Close()
 
-	for _, id := range placementIDs {
-		if _, err := updStmt.Exec(c.ChunkName, now, id); err != nil {
-			return fmt.Errorf("mark placement %d chunk %s: %w", id, c.ChunkName, err)
+	insStmt, err := tx.Prepare(`
+INSERT INTO placements (
+    remote_id, blog_id, site_slug, dest_rel, zip_chunk, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(blog_id, remote_id) DO UPDATE SET
+    dest_rel   = excluded.dest_rel,
+    zip_chunk  = excluded.zip_chunk,
+    updated_at = excluded.updated_at
+WHERE placements.zip_chunk IS NULL
+`)
+	if err != nil {
+		return err
+	}
+	defer insStmt.Close()
+
+	for _, ref := range refs {
+		if ref.PlacementID > 0 {
+			if _, err := updStmt.Exec(c.ChunkName, now, ref.PlacementID); err != nil {
+				return fmt.Errorf("mark placement %d chunk %s: %w", ref.PlacementID, c.ChunkName, err)
+			}
+			continue
+		}
+		if _, err := insStmt.Exec(ref.RemoteID, c.BlogID, c.SiteSlug, ref.DestRel, c.ChunkName, now, now); err != nil {
+			return fmt.Errorf("insert pool placement %s chunk %s: %w", ref.RemoteID, c.ChunkName, err)
 		}
 	}
 
 	return tx.Commit()
 }
 
-// SkippedPlacementUpdate pairs a placement ID with its SKIPPED:<reason> code.
+// SkippedPlacementUpdate pairs a placement ID (or pool-direct remote_id/dest_rel)
+// with its SKIPPED:<reason> code.
 type SkippedPlacementUpdate struct {
 	PlacementID int64
+	RemoteID    string // used when PlacementID == 0 (pool-direct skip)
+	BlogID      int    // used when PlacementID == 0
+	SiteSlug    string // used when PlacementID == 0
+	DestRel     string // used when PlacementID == 0
 	Reason      string // without "SKIPPED:" prefix, e.g. "disallowed-ext:.jfif"
 }
 
@@ -616,11 +794,22 @@ func (s *Store) MarkPlacementsSkipped(skips []SkippedPlacementUpdate) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	stmt, err := tx.Prepare(`UPDATE placements SET zip_chunk = ?, updated_at = ? WHERE id = ?`)
+	updStmt, err := tx.Prepare(`UPDATE placements SET zip_chunk = ?, updated_at = ? WHERE id = ?`)
 	if err != nil {
 		return err
 	}
-	defer stmt.Close()
+	defer updStmt.Close()
+
+	insStmt, err := tx.Prepare(`
+INSERT INTO placements (
+    remote_id, blog_id, site_slug, dest_rel, zip_chunk, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(blog_id, remote_id) DO NOTHING
+`)
+	if err != nil {
+		return err
+	}
+	defer insStmt.Close()
 
 	now := nowUTC()
 	for _, sk := range skips {
@@ -628,8 +817,14 @@ func (s *Store) MarkPlacementsSkipped(skips []SkippedPlacementUpdate) error {
 		if !strings.HasPrefix(val, "SKIPPED:") {
 			val = "SKIPPED:" + val
 		}
-		if _, err := stmt.Exec(val, now, sk.PlacementID); err != nil {
-			return fmt.Errorf("mark skipped placement %d: %w", sk.PlacementID, err)
+		if sk.PlacementID > 0 {
+			if _, err := updStmt.Exec(val, now, sk.PlacementID); err != nil {
+				return fmt.Errorf("mark skipped placement %d: %w", sk.PlacementID, err)
+			}
+			continue
+		}
+		if _, err := insStmt.Exec(sk.RemoteID, sk.BlogID, sk.SiteSlug, sk.DestRel, val, now, now); err != nil {
+			return fmt.Errorf("insert skipped pool placement %s: %w", sk.RemoteID, err)
 		}
 	}
 	return tx.Commit()

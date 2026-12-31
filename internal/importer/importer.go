@@ -50,25 +50,28 @@ func (r ExecRunner) Run(ctx context.Context, bin string, args []string, logWrite
 
 // Options configures sequential VIP media imports.
 type Options struct {
-	VIPApp            string // e.g. "my-app.production" (without leading @)
-	VIPBin            string // default "vip"
-	URLBase           string // optional public HTTPS base URL serving chunks; empty = pass local file path
-	LogsDir           string
-	BlogIDs           []int
-	ChunkName         string
-	Overwrite         bool
-	SaveErrorLog      bool
-	ExportErrorsJSON  bool
-	ExtraArgs         []string
-	MaxRetries        int
-	RetryDelay        time.Duration
-	ImportDelay       time.Duration
-	RetryFailed       bool
-	ContinueOnError   bool
-	DeleteAfterImport bool
-	DryRun            bool
-	Runner            Runner
-	LogFn             func(format string, args ...any)
+	VIPApp              string // e.g. "my-app.production" (without leading @)
+	VIPBin              string // default "vip"
+	URLBase             string // optional public HTTPS base URL serving chunks; empty = pass local file path
+	LogsDir             string
+	BlogIDs             []int
+	ChunkName           string
+	Force               bool // pass --force to skip VIP CLI confirmation prompt
+	Overwrite           bool
+	SaveErrorLog        bool
+	ExportErrorsJSON    bool
+	ExtraArgs           []string
+	MaxRetries          int
+	RetryDelay          time.Duration
+	ImportDelay         time.Duration
+	RetryFailed         bool
+	ContinueOnError     bool
+	DeleteAfterImport   bool
+	DryRun              bool
+	SkipLock            bool // caller already holds import.lock
+	SkipCompletionCheck bool // disable requiring Status: COMPLETED in VIP output
+	Runner              Runner
+	LogFn               func(format string, args ...any)
 }
 
 // Summary reports outcomes of an import run.
@@ -111,7 +114,7 @@ func Run(ctx context.Context, st *store.Store, opts Options) (Summary, error) {
 		return sum, fmt.Errorf("create logs dir %q: %w", opts.LogsDir, err)
 	}
 
-	if !opts.DryRun {
+	if !opts.DryRun && !opts.SkipLock {
 		lockPath := filepath.Join(opts.LogsDir, "import.lock")
 		lock, err := AcquireLock(lockPath)
 		if err != nil {
@@ -201,6 +204,21 @@ func Run(ctx context.Context, st *store.Store, opts Options) (Summary, error) {
 					opts.LogFn("chunk %s attempt %d failed: %v", ch.ChunkName, attempt, lastErr)
 					break
 				}
+				if !opts.SkipCompletionCheck && !rep.isCompleted() {
+					if rep.FinalStatus != "" {
+						lastErr = fmt.Errorf("vip import exited 0 without completing (status: %s; see %s)", rep.FinalStatus, logPath)
+					} else {
+						lastErr = fmt.Errorf("vip import exited 0 without 'Status: COMPLETED' (prompt declined or VIP API error; see %s)", logPath)
+					}
+					opts.LogFn("chunk %s attempt %d failed: %v", ch.ChunkName, attempt, lastErr)
+					if attempt < opts.MaxRetries {
+						if err := sleepCtx(ctx, opts.RetryDelay); err != nil {
+							_ = st.UpdateChunkStatus(ch.ChunkName, store.ChunkFailed, false, lastErr.Error(), lastLogPath)
+							return sum, err
+						}
+					}
+					continue
+				}
 				if !rep.hasErrors() {
 					succeeded = true
 					break
@@ -218,7 +236,11 @@ func Run(ctx context.Context, st *store.Store, opts Options) (Summary, error) {
 					}
 					if committed {
 						partialFailures = matched
-						partialWarning = fmt.Sprintf("imported with %d file error(s) marked SKIPPED:vip-import-error (see %s)", matched, logPath)
+						errRef := logPath
+						if len(rep.ErrorFiles) > 0 {
+							errRef = fmt.Sprintf("%s; error file: %s", logPath, strings.Join(rep.ErrorFiles, ", "))
+						}
+						partialWarning = fmt.Sprintf("imported with %d file error(s) marked SKIPPED:vip-import-error (see %s)", matched, errRef)
 						succeeded = true
 						break
 					}
@@ -295,6 +317,9 @@ func Run(ctx context.Context, st *store.Store, opts Options) (Summary, error) {
 
 func buildVIPArgs(app, sourceArg string, opts Options) []string {
 	args := []string{"@" + app, "import", "media", sourceArg}
+	if opts.Force {
+		args = append(args, "--force")
+	}
 	if opts.Overwrite {
 		args = append(args, "--overwriteExistingFiles")
 	}

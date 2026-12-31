@@ -315,3 +315,77 @@ func TestPackMarksDuplicateDestRelSkippedAcrossRunAndDelta(t *testing.T) {
 		t.Fatalf("expected delta duplicate skipped without new chunk, got %+v", sum2)
 	}
 }
+
+func TestPackMaxChunksAndFromPool(t *testing.T) {
+	dir := t.TempDir()
+	poolDir := filepath.Join(dir, "pool")
+	zipsDir := filepath.Join(dir, "zips")
+	st, err := store.Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	var items []store.SeedItem
+	for _, id := range []string{"P1", "P2", "P3", "P4", "P5"} {
+		rel := "myorg/" + id + ".jpg"
+		full := filepath.Join(poolDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("jpeg-"+id), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		items = append(items, store.SeedItem{RemoteID: id, URL: "https://cdn/" + rel, PoolRel: rel})
+	}
+	if _, err := st.UpsertSeedBatch(items); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`UPDATE assets SET status='completed', file_size=7`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pack 1 chunk of 2 files directly from pool/ with ChunkSizeMB=0.
+	sum1, err := Pack(context.Background(), st, Options{
+		PoolDir:          poolDir,
+		ZipsDir:          zipsDir,
+		Sites:            config.DefaultSingleSite,
+		ChunkSizeMB:      0,
+		MaxFilesPerChunk: 2,
+		MaxChunks:        1,
+		FromPool:         true,
+		Validator:        NewValidator(2048, DefaultAllowExt, "", false),
+	})
+	if err != nil {
+		t.Fatalf("Pack 1: %v", err)
+	}
+	if sum1.ChunksPacked != 1 || sum1.FilesPacked != 2 || len(sum1.PackedChunks) != 1 {
+		t.Fatalf("unexpected Pack 1 summary: %+v", sum1)
+	}
+	if _, err := os.Stat(filepath.Join(zipsDir, "chunk_0001.zip")); err != nil {
+		t.Fatalf("expected chunk_0001.zip: %v", err)
+	}
+
+	// Pack remaining with MaxTotalFiles=2 -> 1 chunk of 2 files (chunk_0002.zip), leaving P5 unpacked.
+	sum2, err := Pack(context.Background(), st, Options{
+		PoolDir:          poolDir,
+		ZipsDir:          zipsDir,
+		Sites:            config.DefaultSingleSite,
+		ChunkSizeMB:      0,
+		MaxFilesPerChunk: 10,
+		MaxTotalFiles:    2,
+		FromPool:         true,
+		Validator:        NewValidator(2048, DefaultAllowExt, "", false),
+	})
+	if err != nil {
+		t.Fatalf("Pack 2: %v", err)
+	}
+	if sum2.ChunksPacked != 1 || sum2.FilesPacked != 2 {
+		t.Fatalf("unexpected Pack 2 summary: %+v", sum2)
+	}
+	var plCount int
+	_ = st.DB().QueryRow(`SELECT COUNT(*) FROM placements`).Scan(&plCount)
+	if plCount != 4 {
+		t.Fatalf("expected 4 placements materialized so far, got %d", plCount)
+	}
+}
